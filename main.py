@@ -12,20 +12,27 @@ from rich.prompt import IntPrompt
 from rich.table import Table
 
 from parser import find_save_files, parse_with_retry
-from ui.app import StardewTrackerApp
+from ui.main_window import run_app
+
+
+def resolve_cli_save(cli_arg: Optional[str]) -> Optional[Path]:
+    if not cli_arg:
+        return None
+    p = Path(cli_arg.strip('"').strip("'")).expanduser()
+    if p.is_dir() and (p / p.name).is_file():
+        return p / p.name
+    if p.is_file():
+        return p
+    print(f"Error: File not found: {p}", file=sys.stderr)
+    sys.exit(1)
 
 
 def choose_save_file(cli_arg: Optional[str]) -> Path:
-    console = Console()
-    if cli_arg:
-        p = Path(cli_arg.strip('"').strip("'")).expanduser()
-        if p.is_dir() and (p / p.name).is_file():
-            return p / p.name
-        if p.is_file():
-            return p
-        console.print(f"[bold red]Error:[/] File not found: {p}")
-        sys.exit(1)
+    resolved = resolve_cli_save(cli_arg)
+    if resolved is not None:
+        return resolved
 
+    console = Console()
     saves = find_save_files()
     if not saves:
         console.print("[yellow]Could not auto-detect any Stardew Valley save files.[/]")
@@ -57,8 +64,8 @@ def main() -> None:
     parser.add_argument("--once", action="store_true", help="Print a quick summary and exit")
     args = parser.parse_args()
 
-    save_path = choose_save_file(args.save_path)
     if args.once:
+        save_path = choose_save_file(args.save_path)
         rep = parse_with_retry(save_path)
         print(
             f"{rep.farm_label} | {rep.season.title()} {rep.day}, Year {rep.year} | "
@@ -68,7 +75,8 @@ def main() -> None:
         )
         return
 
-    StardewTrackerApp(save_path).run()
+    initial_save = resolve_cli_save(args.save_path)
+    sys.exit(run_app(initial_save))
 
 
 if __name__ == "__main__":

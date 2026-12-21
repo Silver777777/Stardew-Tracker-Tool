@@ -1,0 +1,1250 @@
+from __future__ import annotations
+
+import html
+import sys
+import threading
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from PySide6.QtCore import QObject, QRectF, Qt, Signal, Slot
+from PySide6.QtGui import (
+    QBrush,
+    QCloseEvent,
+    QColor,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QShortcut,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStatusBar,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from parser import (
+    CropGroup,
+    SaveReport,
+    find_save_files,
+    get_default_save_dirs,
+    group_crops,
+    parse_with_retry,
+)
+from watcher import SaveWatcher
+
+ROLE_PROGRESS = Qt.ItemDataRole.UserRole + 1
+STYLES_PATH = Path(__file__).resolve().parent / "styles.qss"
+
+# Palette matching styles.qss
+COLOR_WHITE = QColor("#f1f5f9")
+COLOR_DIM = QColor("#8b95a5")
+COLOR_CYAN = QColor("#56d4dd")
+COLOR_GREEN = QColor("#3ddc84")
+COLOR_YELLOW = QColor("#facc15")
+COLOR_RED = QColor("#f87171")
+COLOR_MAGENTA = QColor("#c084fc")
+
+STATUS_FILTERS = (
+    "All",
+    "Ready Now",
+    "Dry / Unwatered",
+    "Wither Risk",
+    "Fertilized",
+    "Unfertilized",
+    "Dead",
+)
+
+
+def _repolish(widget: QWidget) -> None:
+    style = widget.style()
+    style.unpolish(widget)
+    style.polish(widget)
+    widget.update()
+
+
+def _format_mtime(path: Path) -> str:
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+    except OSError:
+        return "unknown"
+
+
+def _progress_data(group: CropGroup) -> Tuple[float, str, str]:
+    """Return (ratio, label, status) for the progress delegate."""
+    if group.dead:
+        return (-1.0, "DEAD", "dead")
+    if group.days_left is None or group.days_left == 0 or group.total_days <= 0:
+        return (1.0, "100%", "ready")
+    ratio = max(0.0, min(1.0, (group.total_days - group.days_left) / group.total_days))
+    pct = int(round(ratio * 100))
+    return (ratio, f"{pct}%", "growing")
+
+
+def _notes_plain_and_color(group: CropGroup) -> Tuple[str, QColor]:
+    parts: List[str] = []
+    if group.regrow_days > 0 and not group.dead:
+        parts.append(f"regrow/{group.regrow_days}d")
+    if group.wither_risk:
+        parts.append("WITHER RISK!")
+    if group.fert_breakdown:
+        parts.append(" | ".join(f"{cnt} {fname}" for fname, cnt in group.fert_breakdown))
+    else:
+        parts.append("no fertilizer")
+
+    text = ", ".join(parts)
+    if group.wither_risk:
+        color = COLOR_RED
+    elif group.fert_breakdown:
+        color = COLOR_MAGENTA
+    else:
+        color = COLOR_DIM
+    return text, color
+
+
+def _matches_filter(group: CropGroup, query: str, status: str) -> bool:
+    if status == "Ready Now" and (group.dead or group.days_left != 0):
+        return False
+    elif status == "Dry / Unwatered" and group.dry_count <= 0:
+        return False
+    elif status == "Wither Risk" and not group.wither_risk:
+        return False
+    elif status == "Fertilized" and group.fert_count <= 0:
+        return False
+    elif status == "Unfertilized" and (group.dead or group.fert_count > 0):
+        return False
+    elif status == "Dead" and not group.dead:
+        return False
+
+    if query:
+        haystack = " ".join(
+            [
+                group.crop_name,
+                group.location_label,
+                group.harvest_date,
+                " ".join(fname for fname, _ in group.fert_breakdown),
+                "wither risk" if group.wither_risk else "",
+                "dead" if group.dead else "",
+                "ready now" if (not group.dead and group.days_left == 0) else "",
+                f"regrow/{group.regrow_days}d" if group.regrow_days > 0 else "",
+            ]
+        ).lower()
+        if query not in haystack:
+            return False
+
+    return True
+
+
+def _days_item_and_sort(group: CropGroup) -> Tuple[str, QColor, bool, Tuple[int, int, str]]:
+    if group.dead:
+        return ("DEAD", COLOR_RED, True, (2, 9999, group.crop_name.lower()))
+    if group.days_left == 0:
+        return ("READY NOW", COLOR_GREEN, True, (0, 0, group.crop_name.lower()))
+    d = group.days_left or 0
+    suffix = "day" if d == 1 else "days"
+    return (f"{d} {suffix}", COLOR_CYAN, False, (1, d, group.crop_name.lower()))
+
+
+class _SortableItem(QTableWidgetItem):
+    def __init__(
+        self,
+        text: str = "",
+        sort_key: Any = None,
+        color: Optional[QColor] = None,
+        bold: bool = False,
+        align: Optional[Qt.AlignmentFlag] = None,
+        tooltip: Optional[str] = None,
+    ) -> None:
+        super().__init__(text)
+        self._sort_key = text.lower() if sort_key is None else sort_key
+        if color is not None:
+            self.setForeground(QBrush(color))
+        if bold:
+            font = self.font()
+            font.setBold(True)
+            self.setFont(font)
+        if align is not None:
+            self.setTextAlignment(align)
+        if tooltip:
+            self.setToolTip(tooltip)
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if isinstance(other, _SortableItem):
+            a, b = self._sort_key, other._sort_key
+            if type(a) is type(b):
+                return a < b
+            return str(a) < str(b)
+        return super().__lt__(other)
+
+
+class _ProgressBarDelegate(QStyledItemDelegate):
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: Any,
+    ) -> None:
+        data = index.data(ROLE_PROGRESS)
+        if data is None:
+            super().paint(painter, option, index)
+            return
+
+        ratio, label, status = data
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        style = option.widget.style() if option.widget else QApplication.style()
+        style.drawPrimitive(
+            QStyle.PrimitiveElement.PE_PanelItemViewItem, option, painter, option.widget
+        )
+
+        rect = QRectF(option.rect).adjusted(6.0, 5.0, -6.0, -5.0)
+        radius = 5.0
+        track_path = QPainterPath()
+        track_path.addRoundedRect(rect, radius, radius)
+
+        if status == "dead":
+            painter.fillPath(track_path, QColor("#3a1b20"))
+            painter.setPen(QPen(QColor("#7f1d1d"), 1.0))
+            painter.drawPath(track_path)
+            text_color = COLOR_RED
+        else:
+            painter.fillPath(track_path, QColor("#0f141d"))
+            fill_color = QColor("#1f7a52") if status == "ready" else QColor("#1c6d82")
+            border_color = QColor("#2ea873") if status == "ready" else QColor("#2c415c")
+
+            clamped = max(0.0, min(1.0, float(ratio)))
+            if clamped > 0.0:
+                fill_width = rect.width() * clamped
+                painter.save()
+                painter.setClipPath(track_path)
+                painter.fillRect(
+                    QRectF(rect.x(), rect.y(), fill_width, rect.height()),
+                    fill_color,
+                )
+                painter.restore()
+
+            painter.setPen(QPen(border_color, 1.0))
+            painter.drawPath(track_path)
+            text_color = COLOR_WHITE
+
+        font = option.font
+        font.setBold(True)
+        font.setPointSize(max(8, font.pointSize() - 1))
+        painter.setFont(font)
+        painter.setPen(text_color)
+        painter.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), str(label))
+        painter.restore()
+
+
+class _KpiCard(QFrame):
+    def __init__(self, title: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setProperty("kpiCard", True)
+        self.setProperty("variant", "")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(2)
+
+        self.title_lbl = QLabel(title)
+        self.title_lbl.setObjectName("kpi-title")
+
+        self.value_lbl = QLabel("—")
+        self.value_lbl.setObjectName("kpi-value")
+        self.value_lbl.setProperty("accent", "")
+
+        self.sub_lbl = QLabel("")
+        self.sub_lbl.setObjectName("kpi-sub")
+
+        layout.addWidget(self.title_lbl)
+        layout.addWidget(self.value_lbl)
+        layout.addWidget(self.sub_lbl)
+
+    def update_card(
+        self,
+        value: str,
+        subtitle: str,
+        variant: str = "",
+        accent: str = "",
+    ) -> None:
+        self.value_lbl.setText(value)
+        self.sub_lbl.setText(subtitle)
+        if self.property("variant") != variant:
+            self.setProperty("variant", variant)
+            _repolish(self)
+        if self.value_lbl.property("accent") != accent:
+            self.value_lbl.setProperty("accent", accent)
+            _repolish(self.value_lbl)
+
+
+class _ReportSignals(QObject):
+    loaded = Signal(int, int, object, bool)  # gen, seq, SaveReport, auto_reloaded
+    failed = Signal(int, int, str, str, bool)  # gen, seq, title, err_msg, auto_reloaded
+
+class _ChevronComboBox(QComboBox):
+    def paintEvent(self, event: Any) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        color = QColor("#e5e7eb") if (self.underMouse() or self.hasFocus()) else QColor("#9ca3af")
+        pen = QPen(
+            color,
+            1.8,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        cx = self.width() - 14.0
+        cy = self.height() / 2.0
+        path = QPainterPath()
+        path.moveTo(cx - 4.0, cy - 2.0)
+        path.lineTo(cx, cy + 2.5)
+        path.lineTo(cx + 4.0, cy - 2.0)
+        painter.drawPath(path)
+        painter.end()
+
+class StardewTrackerMainWindow(QMainWindow):
+    def __init__(self, initial_save: Optional[Path] = None) -> None:
+        super().__init__()
+        self.setWindowTitle("Stardew Crop Tracker")
+        self.resize(1180, 740)
+        self.setMinimumSize(880, 560)
+
+        self._signals = _ReportSignals(self)
+        self._signals.loaded.connect(self._on_report_loaded)
+        self._signals.failed.connect(self._on_report_failed)
+
+        self._state_lock = threading.Lock()
+        self._generation = 0
+        self._parse_seq = 0
+        self._latest_applied_seq = 0
+        self._closing = False
+
+        self._save_path: Optional[Path] = None
+        self._watcher: Optional[SaveWatcher] = None
+        self._progress_delegate = _ProgressBarDelegate(self)
+
+        self._farm_groups: List[CropGroup] = []
+        self._other_groups: List[CropGroup] = []
+        self._sort_state: Dict[str, Tuple[int, Qt.SortOrder]] = {
+            "schedule": (-1, Qt.SortOrder.AscendingOrder),
+            "farm": (-1, Qt.SortOrder.AscendingOrder),
+            "other": (-1, Qt.SortOrder.AscendingOrder),
+        }
+
+        self._build_ui()
+        self._setup_shortcuts()
+        self._init_saves(initial_save)
+        self.tabs.setFocus()
+
+    # ===== UI Construction =====
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        root.setObjectName("root-widget")
+        self.setCentralWidget(root)
+
+        main_layout = QVBoxLayout(root)
+        main_layout.setContentsMargins(14, 14, 14, 10)
+        main_layout.setSpacing(10)
+
+        main_layout.addWidget(self._build_header())
+        main_layout.addWidget(self._build_alert_banner())
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_summary_tab(), "Summary  (Ctrl+1)")
+        self.tabs.addTab(self._build_farm_tab(), "Farm  (Ctrl+2)")
+        self.tabs.addTab(self._build_other_tab(), "Island && Other  (Ctrl+3)")
+        main_layout.addWidget(self.tabs, stretch=1)
+
+        status = QStatusBar()
+        self.setStatusBar(status)
+        self._shortcuts_hint = QLabel("Ctrl+1/2/3 Tabs  •  F5 / Ctrl+R Refresh  •  Ctrl+O Browse  •  Ctrl+Q Quit")
+        self._shortcuts_hint.setStyleSheet("color: #6b7280; padding-right: 6px;")
+        status.addPermanentWidget(self._shortcuts_hint)
+        status.showMessage("Ready")
+
+    def _build_header(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("header-card")
+        outer = QVBoxLayout(card)
+        outer.setContentsMargins(14, 12, 14, 12)
+        outer.setSpacing(8)
+
+        # Top row: farm title + live badge + controls
+        top_row = QHBoxLayout()
+        top_row.setSpacing(10)
+
+        self.farm_title_lbl = QLabel("Stardew Crop Tracker")
+        self.farm_title_lbl.setObjectName("farm-title")
+        top_row.addWidget(self.farm_title_lbl)
+
+        self.live_badge = QLabel("INITIALIZING")
+        self.live_badge.setObjectName("live-badge")
+        self.live_badge.setProperty("state", "loading")
+        top_row.addWidget(self.live_badge)
+
+        top_row.addStretch(1)
+
+        self.save_combo = _ChevronComboBox()
+        self.save_combo.setMinimumWidth(260)
+        self.save_combo.setMaximumWidth(380)
+        self.save_combo.setToolTip("Select a Stardew Valley save file")
+        self.save_combo.currentIndexChanged.connect(self._on_save_combo_changed)
+        top_row.addWidget(self.save_combo)
+
+        self.browse_btn = QPushButton("Browse...")
+        self.browse_btn.setToolTip("Open any save file or '_old' backup (Ctrl+O)")
+        self.browse_btn.clicked.connect(self._on_browse_clicked)
+        top_row.addWidget(self.browse_btn)
+
+        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn.setObjectName("primary-btn")
+        self.refresh_btn.setToolTip("Reload current save file (F5 / Ctrl+R)")
+        self.refresh_btn.clicked.connect(self._on_refresh_clicked)
+        top_row.addWidget(self.refresh_btn)
+
+        outer.addLayout(top_row)
+
+        # Second row: metadata summary
+        self.meta_lbl = QLabel("Loading save file...")
+        self.meta_lbl.setObjectName("meta-line")
+        self.meta_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.meta_lbl.setWordWrap(True)
+        outer.addWidget(self.meta_lbl)
+
+        return card
+
+    def _build_alert_banner(self) -> QFrame:
+        self.alert_banner = QFrame()
+        self.alert_banner.setObjectName("alert-banner")
+        self.alert_banner.setProperty("oldBackup", False)
+        layout = QVBoxLayout(self.alert_banner)
+        layout.setContentsMargins(12, 8, 12, 8)
+
+        self.alert_lbl = QLabel("Waiting for save data...")
+        self.alert_lbl.setObjectName("alert-text")
+        self.alert_lbl.setProperty("oldBackup", False)
+        self.alert_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.alert_lbl.setWordWrap(True)
+        layout.addWidget(self.alert_lbl)
+        return self.alert_banner
+
+    def _build_summary_tab(self) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        content = QWidget()
+        content.setObjectName("summary-content")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
+
+        # KPI Cards row
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        self.kpi_living = _KpiCard("Living Crops")
+        self.kpi_ready = _KpiCard("Ready Now")
+        self.kpi_fert = _KpiCard("Fertilized")
+        self.kpi_dry = _KpiCard("Dry (Unwatered)")
+        self.kpi_wither = _KpiCard("Wither Risk")
+        for card in (
+            self.kpi_living,
+            self.kpi_ready,
+            self.kpi_fert,
+            self.kpi_dry,
+            self.kpi_wither,
+        ):
+            kpi_row.addWidget(card)
+        layout.addLayout(kpi_row)
+
+        # Fertilizer Totals box
+        fert_box = QFrame()
+        fert_box.setObjectName("info-box")
+        fert_layout = QVBoxLayout(fert_box)
+        fert_layout.setContentsMargins(12, 9, 12, 9)
+        self.fert_summary_lbl = QLabel("No fertilizers loaded yet.")
+        self.fert_summary_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.fert_summary_lbl.setWordWrap(True)
+        fert_layout.addWidget(self.fert_summary_lbl)
+        layout.addWidget(fert_box)
+
+        # Empty Fertilized Tiles box (hidden when empty)
+        self.empty_tiles_box = QFrame()
+        self.empty_tiles_box.setObjectName("empty-tiles-box")
+        empty_layout = QVBoxLayout(self.empty_tiles_box)
+        empty_layout.setContentsMargins(12, 9, 12, 9)
+        self.empty_tiles_lbl = QLabel("")
+        self.empty_tiles_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.empty_tiles_lbl.setWordWrap(True)
+        empty_layout.addWidget(self.empty_tiles_lbl)
+        self.empty_tiles_box.setVisible(False)
+        layout.addWidget(self.empty_tiles_box)
+
+        # Upcoming Farm Harvests table
+        sched_title = QLabel("Upcoming Farm Harvests")
+        sched_title.setObjectName("section-title")
+        layout.addWidget(sched_title)
+
+        self.schedule_table = self._make_table(
+            "schedule",
+            ["Harvest Date", "Days Left", "Total Qty", "Crops Breakdown"],
+            stretch_col=3,
+        )
+        self.schedule_table.setMinimumHeight(220)
+        layout.addWidget(self.schedule_table, stretch=1)
+
+        scroll.setWidget(content)
+        return scroll
+
+    def _build_farm_tab(self) -> QWidget:
+        tab = QWidget()
+        tab.setObjectName("farm-tab")
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(8)
+
+        self.farm_search = QLineEdit()
+        self.farm_search.setPlaceholderText("Search crop or fertilizer...")
+        self.farm_search.setClearButtonEnabled(True)
+        self.farm_search.textChanged.connect(self._render_farm_table)
+        controls.addWidget(self.farm_search, stretch=1)
+
+        self.farm_status_combo = _ChevronComboBox()
+        self.farm_status_combo.addItems(list(STATUS_FILTERS))
+        self.farm_status_combo.currentTextChanged.connect(self._render_farm_table)
+        controls.addWidget(self.farm_status_combo)
+
+        self.farm_count_lbl = QLabel("0 groups")
+        self.farm_count_lbl.setObjectName("count-label")
+        self.farm_count_lbl.setMinimumWidth(110)
+        self.farm_count_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        controls.addWidget(self.farm_count_lbl)
+
+        layout.addLayout(controls)
+
+        self.farm_table = self._make_table(
+            "farm",
+            ["Crop", "Qty", "Progress", "Days Left", "Harvest Date", "Fert.", "Dry", "Notes / Fertilizer"],
+            stretch_col=7,
+            progress_col=2,
+            fixed_widths={0: 170, 2: 145},
+        )
+        layout.addWidget(self.farm_table, stretch=1)
+        return tab
+
+    def _build_other_tab(self) -> QWidget:
+        tab = QWidget()
+        tab.setObjectName("other-tab")
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(8)
+
+        self.other_loc_combo = _ChevronComboBox()
+        self.other_loc_combo.setMinimumWidth(160)
+        self.other_loc_combo.addItem("All Locations")
+        self.other_loc_combo.currentTextChanged.connect(self._render_other_table)
+        controls.addWidget(self.other_loc_combo)
+
+        self.other_search = QLineEdit()
+        self.other_search.setPlaceholderText("Search location, crop, or fertilizer...")
+        self.other_search.setClearButtonEnabled(True)
+        self.other_search.textChanged.connect(self._render_other_table)
+        controls.addWidget(self.other_search, stretch=1)
+
+        self.other_status_combo = _ChevronComboBox()
+        self.other_status_combo.addItems(list(STATUS_FILTERS))
+        self.other_status_combo.currentTextChanged.connect(self._render_other_table)
+        controls.addWidget(self.other_status_combo)
+
+        self.other_count_lbl = QLabel("0 groups")
+        self.other_count_lbl.setObjectName("count-label")
+        self.other_count_lbl.setMinimumWidth(110)
+        self.other_count_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        controls.addWidget(self.other_count_lbl)
+
+        layout.addLayout(controls)
+
+        self.other_table = self._make_table(
+            "other",
+            ["Location", "Crop", "Qty", "Progress", "Days Left", "Harvest Date", "Fert.", "Dry", "Notes"],
+            stretch_col=8,
+            progress_col=3,
+            fixed_widths={0: 155, 1: 165, 3: 145},
+        )
+        layout.addWidget(self.other_table, stretch=1)
+        return tab
+
+    def _make_table(
+        self,
+        table_key: str,
+        headers: List[str],
+        stretch_col: int,
+        progress_col: Optional[int] = None,
+        fixed_widths: Optional[Dict[int, int]] = None,
+    ) -> QTableWidget:
+        tbl = QTableWidget(0, len(headers))
+        tbl.setHorizontalHeaderLabels(headers)
+        tbl.setAlternatingRowColors(True)
+        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tbl.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        tbl.setSortingEnabled(False)  # Controlled manually via header clicks
+        tbl.setShowGrid(True)
+
+        vheader = tbl.verticalHeader()
+        vheader.setVisible(False)
+        vheader.setDefaultSectionSize(30)
+
+        header = tbl.horizontalHeader()
+        header.setMinimumSectionSize(55)
+        header.setHighlightSections(False)
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(True)
+        header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        header.setStretchLastSection(True)
+
+        fixed_widths = fixed_widths or {}
+        for col in range(len(headers)):
+            if col == stretch_col:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+            elif col in fixed_widths:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+                tbl.setColumnWidth(col, fixed_widths[col])
+            else:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+
+        if progress_col is not None:
+            tbl.setItemDelegateForColumn(progress_col, self._progress_delegate)
+
+        header.sectionClicked.connect(lambda col, k=table_key, t=tbl: self._on_header_clicked(k, t, col))
+        return tbl
+
+    def _setup_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.tabs.setCurrentIndex(0))
+        QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.tabs.setCurrentIndex(1))
+        QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.tabs.setCurrentIndex(2))
+        QShortcut(QKeySequence("F5"), self, activated=self._on_refresh_clicked)
+        QShortcut(QKeySequence("Ctrl+R"), self, activated=self._on_refresh_clicked)
+        QShortcut(QKeySequence("Ctrl+O"), self, activated=self._on_browse_clicked)
+        QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.close)
+
+    # ===== Save Selection & Watcher Management =====
+
+    def _init_saves(self, initial_save: Optional[Path]) -> None:
+        saves = find_save_files()
+        if initial_save is not None:
+            resolved_initial = initial_save.resolve()
+            if all(p.resolve() != resolved_initial for p in saves):
+                saves.insert(0, initial_save)
+            target = initial_save
+        elif saves:
+            target = saves[0]
+        else:
+            target = None
+
+        self._populate_save_combo(saves, target)
+        if target is not None:
+            self._switch_save(target)
+        else:
+            self._set_live_badge("NO SAVE", "error")
+            self.meta_lbl.setText(
+                "<span style='color:#facc15'>No Stardew Valley saves were auto-detected.</span> "
+                "Click <b>Browse...</b> to choose a save file."
+            )
+            self.alert_lbl.setText("Waiting for a save file to be selected.")
+            self.refresh_btn.setEnabled(False)
+            self.statusBar().showMessage("No save files found — use Browse... to open one.")
+
+    def _populate_save_combo(self, saves: List[Path], selected: Optional[Path]) -> None:
+        self.save_combo.blockSignals(True)
+        self.save_combo.clear()
+        selected_idx = -1
+        target_res = selected.resolve() if selected is not None else None
+        for idx, sp in enumerate(saves):
+            label = f"{sp.name}  —  {_format_mtime(sp)}"
+            self.save_combo.addItem(label, sp)
+            if target_res is not None and sp.resolve() == target_res:
+                selected_idx = idx
+        if selected_idx >= 0:
+            self.save_combo.setCurrentIndex(selected_idx)
+        self.save_combo.blockSignals(False)
+
+    def _stop_watcher(self) -> None:
+        if self._watcher is not None:
+            try:
+                self._watcher.stop()
+            except Exception:
+                pass
+            self._watcher = None
+
+    def _switch_save(self, save_path: Path) -> None:
+        self._stop_watcher()
+        with self._state_lock:
+            self._generation += 1
+            self._latest_applied_seq = 0
+            self._save_path = save_path
+            gen = self._generation
+
+        self.refresh_btn.setEnabled(True)
+        self._set_live_badge("LOADING", "loading")
+        self.statusBar().showMessage(f"Loading {save_path.name}...")
+
+        # Start file watcher safely
+        try:
+            watcher = SaveWatcher(save_path, lambda g=gen, p=save_path: self._on_file_changed(g, p))
+            watcher.start()
+            self._watcher = watcher
+        except Exception as exc:
+            self.statusBar().showMessage(f"Loaded without live watch: {exc}", 5000)
+
+        self._trigger_async_parse(auto_reloaded=False)
+
+    def _trigger_async_parse(self, auto_reloaded: bool) -> None:
+        with self._state_lock:
+            if self._closing or self._save_path is None:
+                return
+            self._parse_seq += 1
+            gen = self._generation
+            seq = self._parse_seq
+            target = self._save_path
+
+        thread = threading.Thread(
+            target=self._parse_worker,
+            args=(gen, seq, target, auto_reloaded),
+            daemon=True,
+        )
+        thread.start()
+
+    def _on_file_changed(self, gen: int, target: Path) -> None:
+        with self._state_lock:
+            if self._closing or gen != self._generation:
+                return
+            self._parse_seq += 1
+            seq = self._parse_seq
+        self._parse_worker(gen, seq, target, auto_reloaded=True)
+
+    def _parse_worker(self, gen: int, seq: int, target: Path, auto_reloaded: bool) -> None:
+        try:
+            report = parse_with_retry(target)
+        except Exception as exc:
+            with self._state_lock:
+                if self._closing or gen != self._generation:
+                    return
+            title = "Auto-refresh failed" if auto_reloaded else "Failed to read save"
+            try:
+                self._signals.failed.emit(gen, seq, title, str(exc), auto_reloaded)
+            except RuntimeError:
+                pass
+            return
+
+        with self._state_lock:
+            if self._closing or gen != self._generation:
+                return
+        try:
+            self._signals.loaded.emit(gen, seq, report, auto_reloaded)
+        except RuntimeError:
+            pass
+
+    # ===== Slots =====
+
+    @Slot(int)
+    def _on_save_combo_changed(self, index: int) -> None:
+        if index < 0:
+            return
+        sp = self.save_combo.itemData(index)
+        if isinstance(sp, Path):
+            if self._save_path is None or sp.resolve() != self._save_path.resolve():
+                self._switch_save(sp)
+
+    @Slot()
+    def _on_browse_clicked(self) -> None:
+        dirs = get_default_save_dirs()
+        start_dir = (
+            str(self._save_path.parent)
+            if self._save_path is not None and self._save_path.parent.is_dir()
+            else (str(dirs[0]) if dirs else str(Path.home()))
+        )
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Stardew Valley Save File",
+            start_dir,
+            "All Files (*)",
+        )
+        if not chosen:
+            return
+
+        new_path = Path(chosen)
+        if not new_path.is_file():
+            self.statusBar().showMessage(f"Invalid file: {new_path}", 4000)
+            return
+
+        # Keep existing items and select or prepend new_path
+        existing: List[Path] = []
+        found = False
+        for i in range(self.save_combo.count()):
+            data = self.save_combo.itemData(i)
+            if isinstance(data, Path):
+                existing.append(data)
+                if data.resolve() == new_path.resolve():
+                    found = True
+        if not found:
+            existing.insert(0, new_path)
+
+        self._populate_save_combo(existing, new_path)
+        self._switch_save(new_path)
+
+    @Slot()
+    def _on_refresh_clicked(self) -> None:
+        if self._save_path is None:
+            return
+        self._set_live_badge("REFRESHING", "loading")
+        self._trigger_async_parse(auto_reloaded=False)
+
+    @Slot(int, int, object, bool)
+    def _on_report_loaded(
+        self,
+        gen: int,
+        seq: int,
+        report: SaveReport,
+        auto_reloaded: bool,
+    ) -> None:
+        with self._state_lock:
+            if self._closing or gen != self._generation or seq < self._latest_applied_seq:
+                return
+            self._latest_applied_seq = seq
+        self._apply_report(report, auto_reloaded=auto_reloaded)
+
+    @Slot(int, int, str, str, bool)
+    def _on_report_failed(
+        self,
+        gen: int,
+        seq: int,
+        title: str,
+        err_msg: str,
+        auto_reloaded: bool,
+    ) -> None:
+        with self._state_lock:
+            if self._closing or gen != self._generation or seq < self._latest_applied_seq:
+                return
+        self._set_live_badge("ERROR", "error")
+        if not auto_reloaded:
+            self.meta_lbl.setText(f"<span style='color:#f87171'><b>{html.escape(title)}:</b> {html.escape(err_msg)}</span>")
+        self.statusBar().showMessage(f"{title}: {err_msg}", 6000)
+
+    def _on_header_clicked(self, key: str, table: QTableWidget, col: int) -> None:
+        cur_col, cur_order = self._sort_state[key]
+        if cur_col == col:
+            new_order = (
+                Qt.SortOrder.DescendingOrder
+                if cur_order == Qt.SortOrder.AscendingOrder
+                else Qt.SortOrder.AscendingOrder
+            )
+        else:
+            new_order = Qt.SortOrder.AscendingOrder
+        self._sort_state[key] = (col, new_order)
+        table.horizontalHeader().setSortIndicator(col, new_order)
+        table.sortItems(col, new_order)
+
+    def _set_live_badge(self, text: str, state: str) -> None:
+        self.live_badge.setText(text)
+        if self.live_badge.property("state") != state:
+            self.live_badge.setProperty("state", state)
+            _repolish(self.live_badge)
+
+    # ===== Data Rendering =====
+
+    def _apply_report(self, report: SaveReport, auto_reloaded: bool = False) -> None:
+        season_title = report.season.title()
+        self.setWindowTitle(f"Stardew Crop Tracker — {report.farm_label}")
+        self.farm_title_lbl.setText(
+            f"{report.farm_label}  ({report.player_name})  •  v{report.version}"
+        )
+
+        watching = self._watcher is not None
+        self._set_live_badge("LIVE WATCHING" if watching else "WATCH PAUSED", "ok" if watching else "error")
+
+        self.meta_lbl.setText(
+            f"Save Date: <b style='color:#56d4dd'>{html.escape(season_title)} {report.day}, Year {report.year}</b> "
+            f"<span style='color:#7c8799'>(6:00 AM wake-up state)</span>  •  "
+            f"{html.escape(report.save_path.name)} ({html.escape(report.mtime_str)})  •  "
+            f"<span style='color:#3ddc84'>{report.parse_ms:.0f} ms (lxml)</span>"
+        )
+
+        # Save Timing Alert Banner
+        is_old = report.is_old_backup
+        alert_lines: List[str] = []
+        if is_old:
+            alert_lines.append(
+                "<b style='color:#f87171'>⚠ You opened an '_old' backup file — it is 1 day behind your main save!</b>"
+            )
+        alert_lines.append(
+            f"<b>SAVE TIMING ALERT:</b> Shows <b>{html.escape(season_title)} {report.day} at 6:00 AM</b> "
+            "(everything saved up to the end of yesterday). Work done today before sleeping is not shown yet."
+        )
+        self.alert_lbl.setText("<br>".join(alert_lines))
+        if self.alert_banner.property("oldBackup") != is_old:
+            self.alert_banner.setProperty("oldBackup", is_old)
+            self.alert_lbl.setProperty("oldBackup", is_old)
+            _repolish(self.alert_banner)
+            _repolish(self.alert_lbl)
+
+        # KPI Cards
+        living_cnt = len(report.living_crops)
+        ready_cnt = report.ready_count
+        fert_cnt = report.fertilized_count
+        fert_pct = (fert_cnt / living_cnt * 100.0) if living_cnt else 0.0
+        dry_cnt = report.dry_count
+        wither_cnt = report.wither_risk_count
+        dead_cnt = report.dead_count
+
+        self.kpi_living.update_card(str(living_cnt), f"{dead_cnt} dead")
+        self.kpi_ready.update_card(
+            str(ready_cnt),
+            "harvest today",
+            variant="ok" if ready_cnt else "",
+            accent="ok" if ready_cnt else "",
+        )
+        self.kpi_fert.update_card(
+            f"{fert_cnt}/{living_cnt}",
+            f"{fert_pct:.1f}% covered",
+            variant="fert",
+            accent="fert",
+        )
+        self.kpi_dry.update_card(
+            str(dry_cnt),
+            "stalled tonight",
+            variant="warn" if dry_cnt else "ok",
+            accent="warn" if dry_cnt else "ok",
+        )
+        self.kpi_wither.update_card(
+            str(wither_cnt),
+            f"after {season_title} 28",
+            variant="danger" if wither_cnt else "ok",
+            accent="danger" if wither_cnt else "ok",
+        )
+
+        # Fertilizer Summary
+        fert_totals = report.fertilizer_totals
+        if fert_totals:
+            parts = [
+                f"<span style='color:#c084fc'>{html.escape(name)}</span>: <b>{cnt}</b>"
+                for name, cnt in fert_totals.most_common()
+            ]
+            self.fert_summary_lbl.setText("<b>Fertilizers in use:</b>  " + "  •  ".join(parts))
+        else:
+            self.fert_summary_lbl.setText(
+                "<span style='color:#8b95a5'>No fertilizers currently applied to living crops.</span>"
+            )
+
+        # Empty Fertilized Tiles
+        if report.empty_fertilized_tiles:
+            lines = [
+                f"<b>{html.escape(loc)}:</b> "
+                + ", ".join(f"{cnt} {html.escape(fname)}" for fname, cnt in cnts.most_common())
+                for loc, cnts in sorted(report.empty_fertilized_tiles.items())
+            ]
+            self.empty_tiles_lbl.setText(
+                "<b style='color:#facc15'>Empty Fertilized Tiles (no crop planted):</b><br>"
+                + "<br>".join(lines)
+            )
+            self.empty_tiles_box.setVisible(True)
+        else:
+            self.empty_tiles_box.setVisible(False)
+
+        # Partition & cache crop groups for instant filtering/sorting
+        farm_records = [r for r in report.records if r.location == "Farm"]
+        other_records = [r for r in report.records if r.location != "Farm"]
+        self._farm_groups = group_crops(farm_records, report.season, report.day, report.year)
+        self._other_groups = group_crops(
+            other_records, report.season, report.day, report.year, include_location=True
+        )
+
+        # Refresh location filter options while keeping previous selection
+        prev_loc = self.other_loc_combo.currentText()
+        locs = sorted({g.location_label for g in self._other_groups})
+        self.other_loc_combo.blockSignals(True)
+        self.other_loc_combo.clear()
+        self.other_loc_combo.addItem("All Locations")
+        for loc in locs:
+            self.other_loc_combo.addItem(loc)
+        idx = self.other_loc_combo.findText(prev_loc)
+        self.other_loc_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.other_loc_combo.blockSignals(False)
+
+        self._render_schedule_table()
+        self._render_farm_table()
+        self._render_other_table()
+
+        if auto_reloaded:
+            self.statusBar().showMessage(
+                f"Save updated! {season_title} {report.day}, Year {report.year} — "
+                f"{ready_cnt} ready now ({report.parse_ms:.0f} ms)",
+                5000,
+            )
+        else:
+            self.statusBar().showMessage(
+                f"Loaded {season_title} {report.day}, Year {report.year} ({report.parse_ms:.0f} ms)",
+                3000,
+            )
+
+    def _apply_saved_sort(self, key: str, table: QTableWidget) -> None:
+        col, order = self._sort_state[key]
+        if col >= 0:
+            table.horizontalHeader().setSortIndicator(col, order)
+            table.sortItems(col, order)
+        else:
+            table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+
+    def _render_schedule_table(self) -> None:
+        by_day: Dict[int, List[CropGroup]] = defaultdict(list)
+        for g in self._farm_groups:
+            if not g.dead and g.days_left is not None:
+                by_day[g.days_left].append(g)
+
+        tbl = self.schedule_table
+        tbl.setRowCount(0)
+        for row_idx, dleft in enumerate(sorted(by_day.keys())):
+            day_groups = by_day[dleft]
+            total_qty = sum(g.qty for g in day_groups)
+            breakdown = ", ".join(f"{g.qty} {g.crop_name}" for g in day_groups)
+            date_str = day_groups[0].harvest_date
+
+            days_text = "READY NOW" if dleft == 0 else f"{dleft} day{'s' if dleft != 1 else ''}"
+            days_color = COLOR_GREEN if dleft == 0 else COLOR_CYAN
+
+            tbl.insertRow(row_idx)
+            tbl.setItem(row_idx, 0, _SortableItem(date_str, sort_key=dleft, color=COLOR_WHITE))
+            tbl.setItem(
+                row_idx,
+                1,
+                _SortableItem(days_text, sort_key=dleft, color=days_color, bold=(dleft == 0)),
+            )
+            tbl.setItem(
+                row_idx,
+                2,
+                _SortableItem(
+                    str(total_qty),
+                    sort_key=total_qty,
+                    color=COLOR_WHITE,
+                    bold=True,
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                row_idx,
+                3,
+                _SortableItem(breakdown, sort_key=breakdown.lower(), color=COLOR_WHITE, tooltip=breakdown),
+            )
+
+        self._apply_saved_sort("schedule", tbl)
+
+    def _render_farm_table(self) -> None:
+        query = self.farm_search.text().strip().lower()
+        status = self.farm_status_combo.currentText()
+        filtered = [g for g in self._farm_groups if _matches_filter(g, query, status)]
+
+        tbl = self.farm_table
+        tbl.setRowCount(0)
+        for row_idx, g in enumerate(filtered):
+            ratio, p_label, p_status = _progress_data(g)
+            days_text, days_color, days_bold, days_sort = _days_item_and_sort(g)
+            notes_text, notes_color = _notes_plain_and_color(g)
+
+            tbl.insertRow(row_idx)
+            tbl.setItem(row_idx, 0, _SortableItem(g.crop_name, color=COLOR_WHITE, bold=True))
+            tbl.setItem(
+                row_idx,
+                1,
+                _SortableItem(
+                    str(g.qty),
+                    sort_key=g.qty,
+                    color=COLOR_WHITE,
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            prog_item = _SortableItem("", sort_key=ratio)
+            prog_item.setData(ROLE_PROGRESS, (ratio, p_label, p_status))
+            tbl.setItem(row_idx, 2, prog_item)
+
+            tbl.setItem(
+                row_idx,
+                3,
+                _SortableItem(days_text, sort_key=days_sort, color=days_color, bold=days_bold),
+            )
+            tbl.setItem(
+                row_idx,
+                4,
+                _SortableItem(g.harvest_date, sort_key=days_sort, color=COLOR_WHITE),
+            )
+            tbl.setItem(
+                row_idx,
+                5,
+                _SortableItem(
+                    str(g.fert_count),
+                    sort_key=g.fert_count,
+                    color=COLOR_MAGENTA if g.fert_count else COLOR_DIM,
+                    bold=bool(g.fert_count),
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                row_idx,
+                6,
+                _SortableItem(
+                    str(g.dry_count),
+                    sort_key=g.dry_count,
+                    color=COLOR_YELLOW if g.dry_count else COLOR_DIM,
+                    bold=bool(g.dry_count),
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                row_idx,
+                7,
+                _SortableItem(
+                    notes_text,
+                    sort_key=notes_text.lower(),
+                    color=notes_color,
+                    bold=g.wither_risk,
+                    tooltip=notes_text,
+                ),
+            )
+
+        self.farm_count_lbl.setText(f"{len(filtered)} of {len(self._farm_groups)} groups")
+        self._apply_saved_sort("farm", tbl)
+
+    def _render_other_table(self) -> None:
+        loc_filter = self.other_loc_combo.currentText()
+        query = self.other_search.text().strip().lower()
+        status = self.other_status_combo.currentText()
+        filtered = [
+            g
+            for g in self._other_groups
+            if (loc_filter == "All Locations" or g.location_label == loc_filter)
+            and _matches_filter(g, query, status)
+        ]
+
+        tbl = self.other_table
+        tbl.setRowCount(0)
+        for row_idx, g in enumerate(filtered):
+            ratio, p_label, p_status = _progress_data(g)
+            days_text, days_color, days_bold, days_sort = _days_item_and_sort(g)
+            notes_text, notes_color = _notes_plain_and_color(g)
+
+            tbl.insertRow(row_idx)
+            tbl.setItem(row_idx, 0, _SortableItem(g.location_label, color=COLOR_CYAN))
+            tbl.setItem(row_idx, 1, _SortableItem(g.crop_name, color=COLOR_WHITE, bold=True))
+            tbl.setItem(
+                row_idx,
+                2,
+                _SortableItem(
+                    str(g.qty),
+                    sort_key=g.qty,
+                    color=COLOR_WHITE,
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            prog_item = _SortableItem("", sort_key=ratio)
+            prog_item.setData(ROLE_PROGRESS, (ratio, p_label, p_status))
+            tbl.setItem(row_idx, 3, prog_item)
+
+            tbl.setItem(
+                row_idx,
+                4,
+                _SortableItem(days_text, sort_key=days_sort, color=days_color, bold=days_bold),
+            )
+            tbl.setItem(
+                row_idx,
+                5,
+                _SortableItem(g.harvest_date, sort_key=days_sort, color=COLOR_WHITE),
+            )
+            tbl.setItem(
+                row_idx,
+                6,
+                _SortableItem(
+                    str(g.fert_count),
+                    sort_key=g.fert_count,
+                    color=COLOR_MAGENTA if g.fert_count else COLOR_DIM,
+                    bold=bool(g.fert_count),
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                row_idx,
+                7,
+                _SortableItem(
+                    str(g.dry_count),
+                    sort_key=g.dry_count,
+                    color=COLOR_YELLOW if g.dry_count else COLOR_DIM,
+                    bold=bool(g.dry_count),
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                row_idx,
+                8,
+                _SortableItem(
+                    notes_text,
+                    sort_key=notes_text.lower(),
+                    color=notes_color,
+                    bold=g.wither_risk,
+                    tooltip=notes_text,
+                ),
+            )
+
+        self.other_count_lbl.setText(f"{len(filtered)} of {len(self._other_groups)} groups")
+        self._apply_saved_sort("other", tbl)
+
+    # ===== Cleanup =====
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        with self._state_lock:
+            self._closing = True
+            self._signals.blockSignals(True)
+        self._stop_watcher()
+        event.accept()
+
+
+def run_app(initial_save: Optional[Path] = None) -> int:
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setApplicationName("Stardew Crop Tracker")
+    if STYLES_PATH.is_file():
+        app.setStyleSheet(STYLES_PATH.read_text(encoding="utf-8"))
+
+    window = StardewTrackerMainWindow(initial_save=initial_save)
+    window.show()
+    return app.exec()
