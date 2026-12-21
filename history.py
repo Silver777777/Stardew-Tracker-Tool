@@ -127,6 +127,14 @@ class SnapshotDiff:
     crop_deltas: List[Tuple[str, int]]
     dead_crop_deltas: List[Tuple[str, int]]
     fert_deltas: List[Tuple[str, int]]
+    days_elapsed: int = 1
+
+
+def _abs_day(snap: SnapshotSummary) -> Optional[int]:
+    season_idx = SEASON_ORDER.get(snap.season)
+    if season_idx is None:
+        return None
+    return ((snap.year - 1) * 4 + season_idx) * 28 + snap.day
 
 
 def _crop_display_name(location_label: str, crop_name: str) -> str:
@@ -162,6 +170,14 @@ def compute_snapshot_diff(
             fert_deltas.append((name, diff))
     fert_deltas.sort(key=lambda item: (-abs(item[1]), item[0].lower()))
 
+    prev_abs = _abs_day(prev)
+    curr_abs = _abs_day(curr)
+    days_elapsed = (
+        curr_abs - prev_abs
+        if (prev_abs is not None and curr_abs is not None and curr_abs >= prev_abs)
+        else 1
+    )
+
     return SnapshotDiff(
         living_delta=curr.living_count - prev.living_count,
         dead_delta=curr.dead_count - prev.dead_count,
@@ -172,6 +188,7 @@ def compute_snapshot_diff(
         crop_deltas=_dict_deltas(prev.living_by_crop, curr.living_by_crop),
         dead_crop_deltas=_dict_deltas(prev.dead_by_crop, curr.dead_by_crop),
         fert_deltas=fert_deltas,
+        days_elapsed=days_elapsed,
     )
 
 
@@ -180,23 +197,27 @@ def format_diff_summary(diff: Optional[SnapshotDiff]) -> str:
         return "First recorded day"
 
     parts: List[str] = []
-    for label, delta in diff.crop_deltas[:4]:
-        parts.append(f"{delta:+d} {label}")
-    if len(diff.crop_deltas) > 4:
-        parts.append(f"+{len(diff.crop_deltas) - 4} more crops")
+    if diff.crop_deltas:
+        for label, delta in diff.crop_deltas[:3]:
+            parts.append(f"{delta:+d} {label}")
+        if len(diff.crop_deltas) > 3:
+            parts.append(f"+{len(diff.crop_deltas) - 3} more crops")
+
     if diff.dead_delta:
         parts.append(f"{diff.dead_delta:+d} dead")
-    if not parts:
-        if diff.ready_delta:
-            parts.append(f"{diff.ready_delta:+d} ready")
-        if diff.dry_delta:
-            parts.append(f"{diff.dry_delta:+d} dry")
-        if diff.fert_delta:
-            parts.append(f"{diff.fert_delta:+d} fert")
-        if diff.wither_delta:
-            parts.append(f"{diff.wither_delta:+d} wither risk")
+    if diff.dry_delta:
+        parts.append(f"{diff.dry_delta:+d} dry")
+    if diff.wither_delta:
+        parts.append(f"{diff.wither_delta:+d} wither risk")
+    if diff.ready_delta:
+        parts.append(f"{diff.ready_delta:+d} ready")
+    if diff.fert_delta and (not diff.crop_deltas or diff.fert_delta != diff.living_delta):
+        parts.append(f"{diff.fert_delta:+d} fert")
 
-    return ", ".join(parts) if parts else "No changes"
+    summary = ", ".join(parts) if parts else "No changes"
+    if diff.days_elapsed > 1:
+        return f"[{diff.days_elapsed}d gap] {summary}"
+    return summary
 
 
 class HistoryStore:

@@ -1197,13 +1197,23 @@ class StardewTrackerMainWindow(QMainWindow):
                     align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 ),
             )
+            if diff is None:
+                summary_color = COLOR_DIM
+            elif diff.dead_delta > 0 or diff.wither_delta > 0:
+                summary_color = COLOR_RED
+            elif diff.dry_delta > 0 or diff.days_elapsed > 1:
+                summary_color = COLOR_YELLOW
+            else:
+                summary_color = COLOR_CYAN
+
             tbl.setItem(
                 row_idx,
                 7,
                 _SortableItem(
                     summary_text,
                     sort_key=summary_text.lower(),
-                    color=COLOR_CYAN if diff is not None else COLOR_DIM,
+                    color=summary_color,
+                    tooltip=summary_text if diff is not None else None,
                 ),
             )
 
@@ -1270,13 +1280,22 @@ class StardewTrackerMainWindow(QMainWindow):
                 "Keep playing and sleep in-game to compare future days automatically.</span>"
             )
         else:
+            gap_html = ""
+            if diff.days_elapsed > 1:
+                missed = diff.days_elapsed - 1
+                day_word = "day" if missed == 1 else "days"
+                gap_html = (
+                    f" <span style='color:#facc15'>({diff.days_elapsed} days later — "
+                    f"{missed} {day_word} not recorded)</span>"
+                )
             lines: List[str] = [
-                f"<b>Compared to {html.escape(prev_snap.date_label)}:</b>  "
+                f"<b>Compared to {html.escape(prev_snap.date_label)}</b>{gap_html}<b>:</b>  "
                 f"Living <b>{diff.living_delta:+d}</b>  •  "
                 f"Ready <b>{diff.ready_delta:+d}</b>  •  "
                 f"Fertilized <b>{diff.fert_delta:+d}</b>  •  "
                 f"Dry <b>{diff.dry_delta:+d}</b>  •  "
-                f"Dead <b>{diff.dead_delta:+d}</b>"
+                f"Dead <b>{diff.dead_delta:+d}</b>  •  "
+                f"Wither <b>{diff.wither_delta:+d}</b>"
             ]
             if diff.crop_deltas:
                 crops_html = ", ".join(
