@@ -3,12 +3,12 @@ from __future__ import annotations
 import html
 import sys
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import QObject, QRectF, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QRect, QRectF, Qt, Signal, Slot, QPoint
 from PySide6.QtGui import (
     QBrush,
     QCloseEvent,
@@ -40,8 +40,13 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
+    QDialog,
+    QMenu,
+    QPlainTextEdit,
 )
 
 from parser import (
@@ -55,16 +60,22 @@ from parser import (
 from watcher import SaveWatcher
 
 ROLE_PROGRESS = Qt.ItemDataRole.UserRole + 1
+ROLE_TILES = Qt.ItemDataRole.UserRole + 2
+ROLE_CROP_KEY = Qt.ItemDataRole.UserRole + 3
+ROLE_LABEL = Qt.ItemDataRole.UserRole + 4
+
 STYLES_PATH = Path(__file__).resolve().parent / "styles.qss"
 
 # Palette matching styles.qss
 COLOR_WHITE = QColor("#f1f5f9")
+COLOR_SUBTLE = QColor("#cbd5e1")
 COLOR_DIM = QColor("#8b95a5")
 COLOR_CYAN = QColor("#56d4dd")
 COLOR_GREEN = QColor("#3ddc84")
 COLOR_YELLOW = QColor("#facc15")
 COLOR_RED = QColor("#f87171")
 COLOR_MAGENTA = QColor("#c084fc")
+COLOR_GOLD = QColor("#e5b95c")
 
 STATUS_FILTERS = (
     "All",
@@ -100,6 +111,23 @@ def _progress_data(group: CropGroup) -> Tuple[float, str, str]:
     ratio = max(0.0, min(1.0, (group.total_days - group.days_left) / group.total_days))
     pct = int(round(ratio * 100))
     return (ratio, f"{pct}%", "growing")
+
+
+def _format_tile_area(tiles: Tuple[Tuple[int, int], ...]) -> str:
+    if not tiles:
+        return "-"
+    if len(tiles) == 1:
+        x, y = tiles[0]
+        return f"({x}, {y})"
+    if len(tiles) <= 3:
+        return ", ".join(f"({x}, {y})" for x, y in tiles)
+    xs = [t[0] for t in tiles]
+    ys = [t[1] for t in tiles]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    if min_x == max_x and min_y == max_y:
+        return f"({min_x}, {min_y})"
+    return f"X:{min_x}–{max_x}, Y:{min_y}–{max_y}"
 
 
 def _notes_plain_and_color(group: CropGroup) -> Tuple[str, QColor]:
@@ -138,11 +166,13 @@ def _matches_filter(group: CropGroup, query: str, status: str) -> bool:
         return False
 
     if query:
+        area_text = _format_tile_area(group.tiles)
         haystack = " ".join(
             [
                 group.crop_name,
                 group.location_label,
                 group.harvest_date,
+                area_text,
                 " ".join(fname for fname, _ in group.fert_breakdown),
                 "wither risk" if group.wither_risk else "",
                 "dead" if group.dead else "",
@@ -196,6 +226,92 @@ class _SortableItem(QTableWidgetItem):
                 return a < b
             return str(a) < str(b)
         return super().__lt__(other)
+
+
+class _SortableTreeItem(QTreeWidgetItem):
+    def __init__(self) -> None:
+        super().__init__()
+        self._sort_keys: Dict[int, Any] = {}
+
+    def set_cell(
+        self,
+        col: int,
+        text: str,
+        sort_key: Any = None,
+        color: Optional[QColor] = None,
+        bold: bool = False,
+        align: Optional[Qt.AlignmentFlag] = None,
+        tooltip: Optional[str] = None,
+    ) -> None:
+        self.setText(col, text)
+        self._sort_keys[col] = text.lower() if sort_key is None else sort_key
+        if color is not None:
+            self.setForeground(col, QBrush(color))
+        if bold:
+            font = self.font(col)
+            font.setBold(True)
+            self.setFont(col, font)
+        if align is not None:
+            self.setTextAlignment(col, align)
+        if tooltip:
+            self.setToolTip(col, tooltip)
+
+    def __lt__(self, other: QTreeWidgetItem) -> bool:
+        tree = self.treeWidget()
+        col = tree.header().sortIndicatorSection() if tree is not None else 0
+        if col < 0:
+            col = 0
+        if isinstance(other, _SortableTreeItem):
+            a = self._sort_keys.get(col, self.text(col).lower())
+            b = other._sort_keys.get(col, other.text(col).lower())
+            if type(a) is type(b):
+                return a < b
+            return str(a) < str(b)
+        return self.text(col).lower() < other.text(col).lower()
+
+
+class _CropTreeWidget(QTreeWidget):
+    def drawBranches(self, painter: QPainter, rect: QRect, index: Any) -> None:
+        super().drawBranches(painter, rect, index)
+        model = self.model()
+        if model is None:
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx = rect.center().x() + 0.5
+        cy = rect.center().y() + 0.5
+
+        if model.hasChildren(index):
+            expanded = self.isExpanded(index)
+            color = COLOR_GOLD if expanded else QColor("#9ca3af")
+            pen = QPen(
+                color,
+                1.8,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            path = QPainterPath()
+            if expanded:
+                path.moveTo(cx - 4.0, cy - 2.0)
+                path.lineTo(cx, cy + 2.5)
+                path.lineTo(cx + 4.0, cy - 2.0)
+            else:
+                path.moveTo(cx - 2.0, cy - 4.0)
+                path.lineTo(cx + 2.5, cy)
+                path.lineTo(cx - 2.0, cy + 4.0)
+            painter.drawPath(path)
+        elif index.parent().isValid():
+            # Subtle tree connector for sub-batches
+            painter.setPen(QPen(QColor("#334155"), 1.0))
+            line_x = rect.left() + self.indentation() * 0.5
+            painter.drawLine(int(line_x), rect.top(), int(line_x), rect.bottom())
+            painter.drawLine(int(line_x), int(cy), rect.right() - 4, int(cy))
+
+        painter.restore()
 
 
 class _ProgressBarDelegate(QStyledItemDelegate):
@@ -304,7 +420,12 @@ class _ReportSignals(QObject):
     loaded = Signal(int, int, object, bool)  # gen, seq, SaveReport, auto_reloaded
     failed = Signal(int, int, str, str, bool)  # gen, seq, title, err_msg, auto_reloaded
 
+
 class _ChevronComboBox(QComboBox):
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setItemDelegate(QStyledItemDelegate(self))
+
     def paintEvent(self, event: Any) -> None:
         super().paintEvent(event)
         painter = QPainter(self)
@@ -328,12 +449,67 @@ class _ChevronComboBox(QComboBox):
         painter.drawPath(path)
         painter.end()
 
+class _TilesDialog(QDialog):
+    def __init__(
+        self,
+        title: str,
+        tiles: Tuple[Tuple[int, int], ...],
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Tile Coordinates — {title}")
+        self.resize(440, 320)
+        self._tiles = tiles
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        area = _format_tile_area(tiles)
+        info = QLabel(
+            f"<b>{html.escape(title)}</b><br>"
+            f"<span style='color:#9ca3af'>{len(tiles)} tile{'s' if len(tiles) != 1 else ''}  •  "
+            f"Area: <span style='color:#56d4dd'>{html.escape(area)}</span></span>"
+        )
+        info.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(info)
+
+        text_box = QPlainTextEdit()
+        text_box.setReadOnly(True)
+        coords = [f"({x}, {y})" for x, y in tiles]
+        lines = [", ".join(coords[i : i + 5]) for i in range(0, len(coords), 5)]
+        text_box.setPlainText("\n".join(lines))
+        layout.addWidget(text_box, stretch=1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+
+        copy_btn = QPushButton("Copy All")
+        copy_btn.setObjectName("primary-btn")
+        copy_btn.clicked.connect(self._copy_all)
+        btn_row.addWidget(copy_btn)
+
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+
+        layout.addLayout(btn_row)
+
+    def _copy_all(self) -> None:
+        text = ", ".join(f"({x}, {y})" for x, y in self._tiles)
+        QApplication.clipboard().setText(text)
+        parent = self.parent()
+        if isinstance(parent, QMainWindow):
+            parent.statusBar().showMessage(
+                f"Copied {len(self._tiles)} coordinates to clipboard", 3000
+            )
+
 class StardewTrackerMainWindow(QMainWindow):
     def __init__(self, initial_save: Optional[Path] = None) -> None:
         super().__init__()
         self.setWindowTitle("Stardew Crop Tracker")
-        self.resize(1180, 740)
-        self.setMinimumSize(880, 560)
+        self.resize(1220, 750)
+        self.setMinimumSize(920, 560)
 
         self._signals = _ReportSignals(self)
         self._signals.loaded.connect(self._on_report_loaded)
@@ -351,6 +527,7 @@ class StardewTrackerMainWindow(QMainWindow):
 
         self._farm_groups: List[CropGroup] = []
         self._other_groups: List[CropGroup] = []
+        self._expanded_crops: Set[str] = set()
         self._sort_state: Dict[str, Tuple[int, Qt.SortOrder]] = {
             "schedule": (-1, Qt.SortOrder.AscendingOrder),
             "farm": (-1, Qt.SortOrder.AscendingOrder),
@@ -384,7 +561,9 @@ class StardewTrackerMainWindow(QMainWindow):
 
         status = QStatusBar()
         self.setStatusBar(status)
-        self._shortcuts_hint = QLabel("Ctrl+1/2/3 Tabs  •  F5 / Ctrl+R Refresh  •  Ctrl+O Browse  •  Ctrl+Q Quit")
+        self._shortcuts_hint = QLabel(
+            "Ctrl+1/2/3 Tabs  •  F5 / Ctrl+R Refresh  •  Ctrl+O Browse  •  Ctrl+Q Quit"
+        )
         self._shortcuts_hint.setStyleSheet("color: #6b7280; padding-right: 6px;")
         status.addPermanentWidget(self._shortcuts_hint)
         status.showMessage("Ready")
@@ -396,7 +575,6 @@ class StardewTrackerMainWindow(QMainWindow):
         outer.setContentsMargins(14, 12, 14, 12)
         outer.setSpacing(8)
 
-        # Top row: farm title + live badge + controls
         top_row = QHBoxLayout()
         top_row.setSpacing(10)
 
@@ -431,7 +609,6 @@ class StardewTrackerMainWindow(QMainWindow):
 
         outer.addLayout(top_row)
 
-        # Second row: metadata summary
         self.meta_lbl = QLabel("Loading save file...")
         self.meta_lbl.setObjectName("meta-line")
         self.meta_lbl.setTextFormat(Qt.TextFormat.RichText)
@@ -466,7 +643,6 @@ class StardewTrackerMainWindow(QMainWindow):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(12)
 
-        # KPI Cards row
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(10)
         self.kpi_living = _KpiCard("Living Crops")
@@ -484,7 +660,6 @@ class StardewTrackerMainWindow(QMainWindow):
             kpi_row.addWidget(card)
         layout.addLayout(kpi_row)
 
-        # Fertilizer Totals box
         fert_box = QFrame()
         fert_box.setObjectName("info-box")
         fert_layout = QVBoxLayout(fert_box)
@@ -495,7 +670,6 @@ class StardewTrackerMainWindow(QMainWindow):
         fert_layout.addWidget(self.fert_summary_lbl)
         layout.addWidget(fert_box)
 
-        # Empty Fertilized Tiles box (hidden when empty)
         self.empty_tiles_box = QFrame()
         self.empty_tiles_box.setObjectName("empty-tiles-box")
         empty_layout = QVBoxLayout(self.empty_tiles_box)
@@ -507,7 +681,6 @@ class StardewTrackerMainWindow(QMainWindow):
         self.empty_tiles_box.setVisible(False)
         layout.addWidget(self.empty_tiles_box)
 
-        # Upcoming Farm Harvests table
         sched_title = QLabel("Upcoming Farm Harvests")
         sched_title.setObjectName("section-title")
         layout.addWidget(sched_title)
@@ -534,7 +707,7 @@ class StardewTrackerMainWindow(QMainWindow):
         controls.setSpacing(8)
 
         self.farm_search = QLineEdit()
-        self.farm_search.setPlaceholderText("Search crop or fertilizer...")
+        self.farm_search.setPlaceholderText("Search crop, fertilizer, or coords...")
         self.farm_search.setClearButtonEnabled(True)
         self.farm_search.textChanged.connect(self._render_farm_table)
         controls.addWidget(self.farm_search, stretch=1)
@@ -544,22 +717,74 @@ class StardewTrackerMainWindow(QMainWindow):
         self.farm_status_combo.currentTextChanged.connect(self._render_farm_table)
         controls.addWidget(self.farm_status_combo)
 
-        self.farm_count_lbl = QLabel("0 groups")
+        self.expand_all_btn = QPushButton("Expand All")
+        self.expand_all_btn.clicked.connect(self.farm_tree_expand_all)
+        controls.addWidget(self.expand_all_btn)
+
+        self.collapse_all_btn = QPushButton("Collapse All")
+        self.collapse_all_btn.clicked.connect(self.farm_tree_collapse_all)
+        controls.addWidget(self.collapse_all_btn)
+
+        self.farm_count_lbl = QLabel("0 crops")
         self.farm_count_lbl.setObjectName("count-label")
-        self.farm_count_lbl.setMinimumWidth(110)
+        self.farm_count_lbl.setMinimumWidth(140)
         self.farm_count_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         controls.addWidget(self.farm_count_lbl)
 
         layout.addLayout(controls)
 
-        self.farm_table = self._make_table(
-            "farm",
-            ["Crop", "Qty", "Progress", "Days Left", "Harvest Date", "Fert.", "Dry", "Notes / Fertilizer"],
-            stretch_col=7,
-            progress_col=2,
-            fixed_widths={0: 170, 2: 145},
-        )
-        layout.addWidget(self.farm_table, stretch=1)
+        headers = [
+            "Crop / Batch",
+            "Qty",
+            "Progress",
+            "Days Left",
+            "Harvest Date",
+            "Fert.",
+            "Dry",
+            "Coords",
+            "Notes / Fertilizer",
+        ]
+        tree = _CropTreeWidget()
+        tree.setColumnCount(len(headers))
+        tree.setHeaderLabels(headers)
+        tree.setAlternatingRowColors(True)
+        tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        tree.setSortingEnabled(False)
+        tree.setUniformRowHeights(True)
+        tree.setIndentation(22)
+        tree.setRootIsDecorated(True)
+        tree.setAnimated(False)
+
+        header = tree.header()
+        header.setMinimumSectionSize(52)
+        header.setHighlightSections(False)
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(True)
+        header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        header.setStretchLastSection(True)
+
+        fixed_widths = {0: 210, 2: 125, 7: 130}
+        for col in range(len(headers)):
+            if col == 8:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+            elif col in fixed_widths:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+                tree.setColumnWidth(col, fixed_widths[col])
+            else:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+
+        tree.setItemDelegateForColumn(2, self._progress_delegate)
+        header.sectionClicked.connect(self._on_farm_header_clicked)
+        tree.itemExpanded.connect(self._on_farm_item_expanded)
+        tree.itemCollapsed.connect(self._on_farm_item_collapsed)
+        tree.itemSelectionChanged.connect(self._on_farm_selection_changed)
+        tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        tree.customContextMenuRequested.connect(self._on_farm_context_menu)
+
+        self.farm_tree = tree
+        layout.addWidget(self.farm_tree, stretch=1)
         return tab
 
     def _build_other_tab(self) -> QWidget:
@@ -579,7 +804,7 @@ class StardewTrackerMainWindow(QMainWindow):
         controls.addWidget(self.other_loc_combo)
 
         self.other_search = QLineEdit()
-        self.other_search.setPlaceholderText("Search location, crop, or fertilizer...")
+        self.other_search.setPlaceholderText("Search location, crop, fertilizer, or coords...")
         self.other_search.setClearButtonEnabled(True)
         self.other_search.textChanged.connect(self._render_other_table)
         controls.addWidget(self.other_search, stretch=1)
@@ -599,11 +824,25 @@ class StardewTrackerMainWindow(QMainWindow):
 
         self.other_table = self._make_table(
             "other",
-            ["Location", "Crop", "Qty", "Progress", "Days Left", "Harvest Date", "Fert.", "Dry", "Notes"],
-            stretch_col=8,
+            [
+                "Location",
+                "Crop",
+                "Qty",
+                "Progress",
+                "Days Left",
+                "Harvest Date",
+                "Fert.",
+                "Dry",
+                "Coords",
+                "Notes",
+            ],
+            stretch_col=9,
             progress_col=3,
-            fixed_widths={0: 155, 1: 165, 3: 145},
+            fixed_widths={0: 140, 1: 155, 3: 135, 8: 135},
         )
+        self.other_table.itemSelectionChanged.connect(self._on_other_selection_changed)
+        self.other_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.other_table.customContextMenuRequested.connect(self._on_other_context_menu)
         layout.addWidget(self.other_table, stretch=1)
         return tab
 
@@ -621,7 +860,7 @@ class StardewTrackerMainWindow(QMainWindow):
         tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         tbl.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        tbl.setSortingEnabled(False)  # Controlled manually via header clicks
+        tbl.setSortingEnabled(False)
         tbl.setShowGrid(True)
 
         vheader = tbl.verticalHeader()
@@ -722,7 +961,6 @@ class StardewTrackerMainWindow(QMainWindow):
         self._set_live_badge("LOADING", "loading")
         self.statusBar().showMessage(f"Loading {save_path.name}...")
 
-        # Start file watcher safely
         try:
             watcher = SaveWatcher(save_path, lambda g=gen, p=save_path: self._on_file_changed(g, p))
             watcher.start()
@@ -811,7 +1049,6 @@ class StardewTrackerMainWindow(QMainWindow):
             self.statusBar().showMessage(f"Invalid file: {new_path}", 4000)
             return
 
-        # Keep existing items and select or prepend new_path
         existing: List[Path] = []
         found = False
         for i in range(self.save_combo.count()):
@@ -861,7 +1098,9 @@ class StardewTrackerMainWindow(QMainWindow):
                 return
         self._set_live_badge("ERROR", "error")
         if not auto_reloaded:
-            self.meta_lbl.setText(f"<span style='color:#f87171'><b>{html.escape(title)}:</b> {html.escape(err_msg)}</span>")
+            self.meta_lbl.setText(
+                f"<span style='color:#f87171'><b>{html.escape(title)}:</b> {html.escape(err_msg)}</span>"
+            )
         self.statusBar().showMessage(f"{title}: {err_msg}", 6000)
 
     def _on_header_clicked(self, key: str, table: QTableWidget, col: int) -> None:
@@ -877,6 +1116,132 @@ class StardewTrackerMainWindow(QMainWindow):
         self._sort_state[key] = (col, new_order)
         table.horizontalHeader().setSortIndicator(col, new_order)
         table.sortItems(col, new_order)
+
+    def _on_farm_header_clicked(self, col: int) -> None:
+        cur_col, cur_order = self._sort_state["farm"]
+        if cur_col == col:
+            new_order = (
+                Qt.SortOrder.DescendingOrder
+                if cur_order == Qt.SortOrder.AscendingOrder
+                else Qt.SortOrder.AscendingOrder
+            )
+        else:
+            new_order = Qt.SortOrder.AscendingOrder
+        self._sort_state["farm"] = (col, new_order)
+        self.farm_tree.header().setSortIndicator(col, new_order)
+        self.farm_tree.sortItems(col, new_order)
+
+    @Slot()
+    def farm_tree_expand_all(self) -> None:
+        self.farm_tree.expandAll()
+
+    @Slot()
+    def farm_tree_collapse_all(self) -> None:
+        self.farm_tree.collapseAll()
+
+    def _on_farm_item_expanded(self, item: QTreeWidgetItem) -> None:
+        key = item.data(0, ROLE_CROP_KEY)
+        if isinstance(key, str):
+            self._expanded_crops.add(key)
+
+    def _on_farm_item_collapsed(self, item: QTreeWidgetItem) -> None:
+        key = item.data(0, ROLE_CROP_KEY)
+        if isinstance(key, str):
+            self._expanded_crops.discard(key)
+
+    def _on_farm_selection_changed(self) -> None:
+        selected = self.farm_tree.selectedItems()
+        if not selected:
+            return
+        item = selected[0]
+        label = item.data(0, ROLE_LABEL) or item.text(0)
+        tiles = item.data(0, ROLE_TILES) or ()
+        if tiles:
+            self.statusBar().showMessage(
+                f"Selected {label}  —  {len(tiles)} tile{'s' if len(tiles) != 1 else ''}: "
+                f"{_format_tile_area(tiles)}",
+                7000,
+            )
+
+    def _on_other_selection_changed(self) -> None:
+        selected = self.other_table.selectedItems()
+        if not selected:
+            return
+        row = selected[0].row()
+        loc_item = self.other_table.item(row, 0)
+        crop_item = self.other_table.item(row, 1)
+        coords_item = self.other_table.item(row, 8)
+        if loc_item and crop_item and coords_item:
+            tiles = coords_item.data(ROLE_TILES) or ()
+            if tiles:
+                self.statusBar().showMessage(
+                    f"Selected {loc_item.text()} • {crop_item.text()}  —  "
+                    f"{len(tiles)} tile{'s' if len(tiles) != 1 else ''}: {coords_item.text()}",
+                    7000,
+                )
+
+    def _show_tiles_context_menu(
+        self,
+        global_pos: QPoint,
+        label: str,
+        tiles: Tuple[Tuple[int, int], ...],
+    ) -> None:
+        menu = QMenu(self)
+
+        locations_action = menu.addAction(f"Locations ({len(tiles)} tile{'s' if len(tiles) != 1 else ''})...")
+        locations_action.setEnabled(bool(tiles))
+
+        copy_action = menu.addAction("Copy Coordinates")
+        copy_action.setEnabled(bool(tiles))
+
+        menu.addSeparator()
+
+        map_action = menu.addAction("Show on Map (Soon)")
+        map_action.setEnabled(False)
+
+        chosen = menu.exec(global_pos)
+        if chosen == locations_action and tiles:
+            dlg = _TilesDialog(label, tiles, self)
+            dlg.exec()
+        elif chosen == copy_action and tiles:
+            text = ", ".join(f"({x}, {y})" for x, y in tiles)
+            QApplication.clipboard().setText(text)
+            self.statusBar().showMessage(
+                f"Copied {len(tiles)} coordinate{'s' if len(tiles) != 1 else ''} for {label}",
+                3500,
+            )
+
+    def _on_farm_context_menu(self, pos: QPoint) -> None:
+        item = self.farm_tree.itemAt(pos)
+        if item is None:
+            return
+        self.farm_tree.setCurrentItem(item)
+        label = item.data(0, ROLE_LABEL) or item.text(0)
+        tiles = item.data(0, ROLE_TILES) or ()
+        self._show_tiles_context_menu(
+            self.farm_tree.viewport().mapToGlobal(pos),
+            str(label),
+            tuple(tiles),
+        )
+
+    def _on_other_context_menu(self, pos: QPoint) -> None:
+        item = self.other_table.itemAt(pos)
+        if item is None:
+            return
+        row = item.row()
+        self.other_table.selectRow(row)
+        loc_item = self.other_table.item(row, 0)
+        crop_item = self.other_table.item(row, 1)
+        coords_item = self.other_table.item(row, 8)
+        if not (loc_item and crop_item and coords_item):
+            return
+        label = f"{loc_item.text()} • {crop_item.text()}"
+        tiles = coords_item.data(ROLE_TILES) or ()
+        self._show_tiles_context_menu(
+            self.other_table.viewport().mapToGlobal(pos),
+            label,
+            tuple(tiles),
+        )
 
     def _set_live_badge(self, text: str, state: str) -> None:
         self.live_badge.setText(text)
@@ -903,7 +1268,6 @@ class StardewTrackerMainWindow(QMainWindow):
             f"<span style='color:#3ddc84'>{report.parse_ms:.0f} ms (lxml)</span>"
         )
 
-        # Save Timing Alert Banner
         is_old = report.is_old_backup
         alert_lines: List[str] = []
         if is_old:
@@ -921,7 +1285,6 @@ class StardewTrackerMainWindow(QMainWindow):
             _repolish(self.alert_banner)
             _repolish(self.alert_lbl)
 
-        # KPI Cards
         living_cnt = len(report.living_crops)
         ready_cnt = report.ready_count
         fert_cnt = report.fertilized_count
@@ -956,7 +1319,6 @@ class StardewTrackerMainWindow(QMainWindow):
             accent="danger" if wither_cnt else "ok",
         )
 
-        # Fertilizer Summary
         fert_totals = report.fertilizer_totals
         if fert_totals:
             parts = [
@@ -969,7 +1331,6 @@ class StardewTrackerMainWindow(QMainWindow):
                 "<span style='color:#8b95a5'>No fertilizers currently applied to living crops.</span>"
             )
 
-        # Empty Fertilized Tiles
         if report.empty_fertilized_tiles:
             lines = [
                 f"<b>{html.escape(loc)}:</b> "
@@ -984,7 +1345,6 @@ class StardewTrackerMainWindow(QMainWindow):
         else:
             self.empty_tiles_box.setVisible(False)
 
-        # Partition & cache crop groups for instant filtering/sorting
         farm_records = [r for r in report.records if r.location == "Farm"]
         other_records = [r for r in report.records if r.location != "Farm"]
         self._farm_groups = group_crops(farm_records, report.season, report.day, report.year)
@@ -992,7 +1352,6 @@ class StardewTrackerMainWindow(QMainWindow):
             other_records, report.season, report.day, report.year, include_location=True
         )
 
-        # Refresh location filter options while keeping previous selection
         prev_loc = self.other_loc_combo.currentText()
         locs = sorted({g.location_label for g in self._other_groups})
         self.other_loc_combo.blockSignals(True)
@@ -1066,85 +1425,263 @@ class StardewTrackerMainWindow(QMainWindow):
             tbl.setItem(
                 row_idx,
                 3,
-                _SortableItem(breakdown, sort_key=breakdown.lower(), color=COLOR_WHITE, tooltip=breakdown),
+                _SortableItem(breakdown, sort_key=breakdown.lower(), color=COLOR_WHITE),
             )
 
         self._apply_saved_sort("schedule", tbl)
 
+    def _populate_leaf_tree_item(
+        self,
+        item: _SortableTreeItem,
+        g: CropGroup,
+        first_col_text: str,
+        first_col_color: QColor,
+        first_col_bold: bool,
+        first_col_sort: Any,
+        selection_label: str,
+    ) -> None:
+        ratio, p_label, p_status = _progress_data(g)
+        days_text, days_color, days_bold, days_sort = _days_item_and_sort(g)
+        notes_text, notes_color = _notes_plain_and_color(g)
+        area_text = _format_tile_area(g.tiles)
+
+        item.set_cell(
+            0,
+            first_col_text,
+            sort_key=first_col_sort,
+            color=first_col_color,
+            bold=first_col_bold,
+        )
+        item.set_cell(
+            1,
+            str(g.qty),
+            sort_key=g.qty,
+            color=COLOR_WHITE,
+            align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+        )
+        item.set_cell(2, "", sort_key=ratio)
+        item.setData(2, ROLE_PROGRESS, (ratio, p_label, p_status))
+        item.set_cell(3, days_text, sort_key=days_sort, color=days_color, bold=days_bold)
+        item.set_cell(4, g.harvest_date, sort_key=days_sort, color=COLOR_WHITE)
+        item.set_cell(
+            5,
+            str(g.fert_count),
+            sort_key=g.fert_count,
+            color=COLOR_MAGENTA if g.fert_count else COLOR_DIM,
+            bold=bool(g.fert_count),
+            align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+        )
+        item.set_cell(
+            6,
+            str(g.dry_count),
+            sort_key=g.dry_count,
+            color=COLOR_YELLOW if g.dry_count else COLOR_DIM,
+            bold=bool(g.dry_count),
+            align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+        )
+        item.set_cell(7, area_text, sort_key=g.tiles[0] if g.tiles else (9999, 9999), color=COLOR_CYAN,)
+        item.set_cell(
+            8,
+            notes_text,
+            sort_key=notes_text.lower(),
+            color=notes_color,
+            bold=g.wither_risk,
+        )
+        item.setData(0, ROLE_TILES, g.tiles)
+        item.setData(0, ROLE_LABEL, selection_label)
+
     def _render_farm_table(self) -> None:
         query = self.farm_search.text().strip().lower()
         status = self.farm_status_combo.currentText()
+        filtering = bool(query) or status != "All"
         filtered = [g for g in self._farm_groups if _matches_filter(g, query, status)]
 
-        tbl = self.farm_table
-        tbl.setRowCount(0)
-        for row_idx, g in enumerate(filtered):
-            ratio, p_label, p_status = _progress_data(g)
-            days_text, days_color, days_bold, days_sort = _days_item_and_sort(g)
-            notes_text, notes_color = _notes_plain_and_color(g)
+        by_crop: Dict[str, List[CropGroup]] = defaultdict(list)
+        for g in filtered:
+            by_crop[g.crop_name].append(g)
 
-            tbl.insertRow(row_idx)
-            tbl.setItem(row_idx, 0, _SortableItem(g.crop_name, color=COLOR_WHITE, bold=True))
-            tbl.setItem(
-                row_idx,
+        # Natural order: crops with earliest living harvest first, then dead-only crops
+        def crop_order(crop_name: str) -> Tuple[int, int, str]:
+            batches = by_crop[crop_name]
+            living = [g for g in batches if not g.dead]
+            if not living:
+                return (2, 9999, crop_name.lower())
+            earliest = min(g.days_left if g.days_left is not None else 9999 for g in living)
+            return (0 if earliest == 0 else 1, earliest, crop_name.lower())
+
+        tree = self.farm_tree
+        tree.blockSignals(True)
+        tree.clear()
+
+        for crop_name in sorted(by_crop.keys(), key=crop_order):
+            batches = sorted(by_crop[crop_name], key=lambda g: _days_item_and_sort(g)[3])
+
+            # Single matching batch: show one flat row with no unnecessary expand arrow
+            if len(batches) == 1:
+                g = batches[0]
+                row = _SortableTreeItem()
+                self._populate_leaf_tree_item(
+                    row,
+                    g,
+                    first_col_text=g.crop_name,
+                    first_col_color=COLOR_WHITE,
+                    first_col_bold=True,
+                    first_col_sort=g.crop_name.lower(),
+                    selection_label=f"{g.crop_name} ({g.harvest_date})" if not g.dead else f"{g.crop_name} (DEAD)",
+                )
+                tree.addTopLevelItem(row)
+                continue
+
+            # Multiple batches: parent summary row + child batch rows
+            living_batches = [g for g in batches if not g.dead]
+            dead_qty = sum(g.qty for g in batches if g.dead)
+            living_qty = sum(g.qty for g in living_batches)
+            total_qty = living_qty + dead_qty
+            total_fert = sum(g.fert_count for g in batches)
+            total_dry = sum(g.dry_count for g in batches)
+            any_wither = any(g.wither_risk for g in living_batches)
+            all_tiles = tuple(sorted({t for g in batches for t in g.tiles}))
+
+            fert_counter: Counter[str] = Counter()
+            for g in batches:
+                for fname, cnt in g.fert_breakdown:
+                    fert_counter[fname] += cnt
+
+            parent = _SortableTreeItem()
+            parent.setData(0, ROLE_CROP_KEY, crop_name)
+            parent.setData(0, ROLE_TILES, all_tiles)
+            parent.setData(0, ROLE_LABEL, f"{crop_name} ({len(batches)} batches)")
+
+            parent.set_cell(
+                0,
+                f"{crop_name}  ({len(batches)} batches)",
+                sort_key=crop_name.lower(),
+                color=COLOR_WHITE,
+                bold=True,
+            )
+
+            qty_text = f"{living_qty} (+{dead_qty})" if (living_qty and dead_qty) else str(total_qty)
+
+            parent.set_cell(
                 1,
-                _SortableItem(
-                    str(g.qty),
-                    sort_key=g.qty,
-                    color=COLOR_WHITE,
-                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                ),
+                qty_text,
+                sort_key=total_qty,
+                color=COLOR_WHITE if living_qty else COLOR_RED,
+                bold=True,
+                align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
             )
-            prog_item = _SortableItem("", sort_key=ratio)
-            prog_item.setData(ROLE_PROGRESS, (ratio, p_label, p_status))
-            tbl.setItem(row_idx, 2, prog_item)
 
-            tbl.setItem(
-                row_idx,
-                3,
-                _SortableItem(days_text, sort_key=days_sort, color=days_color, bold=days_bold),
-            )
-            tbl.setItem(
-                row_idx,
-                4,
-                _SortableItem(g.harvest_date, sort_key=days_sort, color=COLOR_WHITE),
-            )
-            tbl.setItem(
-                row_idx,
+            if living_batches and living_qty > 0:
+                weighted_ratio = sum(_progress_data(g)[0] * g.qty for g in living_batches) / living_qty
+                avg_ratio = max(0.0, min(1.0, weighted_ratio))
+                p_status = "ready" if avg_ratio >= 0.999 else "growing"
+                p_label = f"{int(round(avg_ratio * 100))}%"
+                prog_data = (avg_ratio, p_label, p_status)
+            else:
+                avg_ratio = -1.0
+                prog_data = (-1.0, "DEAD", "dead")
+            parent.set_cell(2, "", sort_key=avg_ratio)
+            parent.setData(2, ROLE_PROGRESS, prog_data)
+
+            if living_batches:
+                earliest_batch = min(
+                    living_batches,
+                    key=lambda g: g.days_left if g.days_left is not None else 9999,
+                )
+                days_text, days_color, days_bold, days_sort = _days_item_and_sort(earliest_batch)
+                harvest_date = earliest_batch.harvest_date
+            else:
+                days_text, days_color, days_bold = "DEAD", COLOR_RED, True
+                days_sort = (2, 9999, crop_name.lower())
+                harvest_date = "-"
+
+            parent.set_cell(3, days_text, sort_key=days_sort, color=days_color, bold=days_bold)
+            parent.set_cell(4, harvest_date, sort_key=days_sort, color=COLOR_WHITE)
+
+
+            parent.set_cell(
                 5,
-                _SortableItem(
-                    str(g.fert_count),
-                    sort_key=g.fert_count,
-                    color=COLOR_MAGENTA if g.fert_count else COLOR_DIM,
-                    bold=bool(g.fert_count),
-                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                ),
+                str(total_fert),
+                sort_key=total_fert,
+                color=COLOR_MAGENTA if total_fert else COLOR_DIM,
+                bold=bool(total_fert),
+                align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
             )
-            tbl.setItem(
-                row_idx,
+            parent.set_cell(
                 6,
-                _SortableItem(
-                    str(g.dry_count),
-                    sort_key=g.dry_count,
-                    color=COLOR_YELLOW if g.dry_count else COLOR_DIM,
-                    bold=bool(g.dry_count),
-                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                ),
+                str(total_dry),
+                sort_key=total_dry,
+                color=COLOR_YELLOW if total_dry else COLOR_DIM,
+                bold=bool(total_dry),
+                align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
             )
-            tbl.setItem(
-                row_idx,
+            parent.set_cell(
                 7,
-                _SortableItem(
-                    notes_text,
-                    sort_key=notes_text.lower(),
-                    color=notes_color,
-                    bold=g.wither_risk,
-                    tooltip=notes_text,
-                ),
+                _format_tile_area(all_tiles),
+                sort_key=all_tiles[0] if all_tiles else (9999, 9999),
+                color=COLOR_CYAN,
             )
 
-        self.farm_count_lbl.setText(f"{len(filtered)} of {len(self._farm_groups)} groups")
-        self._apply_saved_sort("farm", tbl)
+            note_parts: List[str] = []
+            ready_qty = sum(g.qty for g in living_batches if g.days_left == 0)
+            if ready_qty:
+                note_parts.append(f"{ready_qty} ready")
+            if dead_qty:
+                note_parts.append(f"{dead_qty} dead")
+            if living_batches and living_batches[0].regrow_days > 0:
+                note_parts.append(f"regrow/{living_batches[0].regrow_days}d")
+            if any_wither:
+                note_parts.append("WITHER RISK!")
+            if fert_counter:
+                note_parts.append(" | ".join(f"{cnt} {fname}" for fname, cnt in fert_counter.most_common()))
+            else:
+                note_parts.append("no fertilizer")
+            notes_text = ", ".join(note_parts)
+            notes_color = COLOR_RED if any_wither else (COLOR_MAGENTA if fert_counter else COLOR_DIM)
+            parent.set_cell(8, notes_text, sort_key=notes_text.lower(), color=notes_color, bold=any_wither,)
+
+            for g in batches:
+                if g.dead:
+                    child_label = "DEAD"
+                    child_color = COLOR_RED
+                    child_bold = True
+                elif g.days_left == 0:
+                    child_label = f"{g.harvest_date} — READY NOW"
+                    child_color = COLOR_GREEN
+                    child_bold = True
+                else:
+                    d = g.days_left or 0
+                    child_label = f"{g.harvest_date} — {d} day{'s' if d != 1 else ''}"
+                    child_color = COLOR_SUBTLE
+                    child_bold = False
+
+                child = _SortableTreeItem()
+                self._populate_leaf_tree_item(
+                    child,
+                    g,
+                    first_col_text=child_label,
+                    first_col_color=child_color,
+                    first_col_bold=child_bold,
+                    first_col_sort=_days_item_and_sort(g)[3],
+                    selection_label=f"{g.crop_name} — {child_label}",
+                )
+                parent.addChild(child)
+
+            tree.addTopLevelItem(parent)
+            parent.setExpanded(filtering or crop_name in self._expanded_crops)
+
+        tree.blockSignals(False)
+
+        self.farm_count_lbl.setText(
+            f"{len(by_crop)} crop{'s' if len(by_crop) != 1 else ''} • {len(filtered)}/{len(self._farm_groups)} batches"
+        )
+
+        col, order = self._sort_state["farm"]
+        if col >= 0:
+            tree.header().setSortIndicator(col, order)
+            tree.sortItems(col, order)
+        else:
+            tree.header().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
 
     def _render_other_table(self) -> None:
         loc_filter = self.other_loc_combo.currentText()
@@ -1163,6 +1700,7 @@ class StardewTrackerMainWindow(QMainWindow):
             ratio, p_label, p_status = _progress_data(g)
             days_text, days_color, days_bold, days_sort = _days_item_and_sort(g)
             notes_text, notes_color = _notes_plain_and_color(g)
+            area_text = _format_tile_area(g.tiles)
 
             tbl.insertRow(row_idx)
             tbl.setItem(row_idx, 0, _SortableItem(g.location_label, color=COLOR_CYAN))
@@ -1213,15 +1751,21 @@ class StardewTrackerMainWindow(QMainWindow):
                     align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 ),
             )
+            coords_item = _SortableItem(
+                area_text,
+                sort_key=g.tiles[0] if g.tiles else (9999, 9999),
+                color=COLOR_CYAN,
+            )
+            coords_item.setData(ROLE_TILES, g.tiles)
+            tbl.setItem(row_idx, 8, coords_item)
             tbl.setItem(
                 row_idx,
-                8,
+                9,
                 _SortableItem(
                     notes_text,
                     sort_key=notes_text.lower(),
                     color=notes_color,
                     bold=g.wither_risk,
-                    tooltip=notes_text,
                 ),
             )
 

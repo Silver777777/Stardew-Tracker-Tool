@@ -112,6 +112,7 @@ QComboBox {
     border-radius: 6px;
     padding: 5px 26px 5px 10px;
     min-height: 20px;
+    combobox-popup: 0;
 }
 
 QComboBox:hover,
@@ -131,6 +132,28 @@ QComboBox::down-arrow {
     border: none;
     width: 0px;
     height: 0px;
+}
+
+QComboBox QAbstractItemView {
+    background-color: #1b2230;
+    color: #e5e7eb;
+    border: 1px solid #354259;
+    padding: 4px;
+    outline: 0;
+    selection-background-color: #263a59;
+    selection-color: #f8fafc;
+}
+
+QComboBox QAbstractItemView::item {
+    min-height: 24px;
+    padding: 3px 10px;
+    border-radius: 4px;
+}
+
+QComboBox QAbstractItemView::item:hover,
+QComboBox QAbstractItemView::item:selected {
+    background-color: #263a59;
+    color: #f8fafc;
 }
 
 /* ===== Alert Banner ===== */
@@ -307,6 +330,43 @@ QHeaderView::section:hover {
     color: #ffffff;
 }
 
+/* ===== Farm Crop Tree ===== */
+QTreeWidget {
+    background-color: #171d29;
+    alternate-background-color: #1c2433;
+    color: #e5e7eb;
+    border: 1px solid #2a3447;
+    border-radius: 8px;
+    outline: 0;
+}
+
+QTreeWidget::item {
+    height: 30px;
+    padding: 0px 6px;
+    border-bottom: 1px solid #222b3c;
+}
+
+QTreeWidget::item:selected {
+    background-color: #263a59;
+    color: #f8fafc;
+}
+
+QTreeWidget::branch {
+    background: transparent;
+}
+
+QTreeWidget::branch:selected {
+    background-color: #263a59;
+}
+
+QTreeWidget::branch:has-children:!has-siblings:closed,
+QTreeWidget::branch:closed:has-children:has-siblings,
+QTreeWidget::branch:open:has-children:!has-siblings,
+QTreeWidget::branch:open:has-children:has-siblings {
+    border-image: none;
+    image: none;
+}
+
 /* ===== Scroll Areas & Scrollbars ===== */
 QScrollArea {
     background: transparent;
@@ -365,4 +425,48 @@ QStatusBar {
 
 QStatusBar::item {
     border: none;
+}
+
+/* ===== Context Menu & Dialogs ===== */
+QMenu {
+    background-color: #1b2230;
+    color: #e5e7eb;
+    border: 1px solid #354259;
+    border-radius: 6px;
+    padding: 5px;
+}
+
+QMenu::item {
+    padding: 6px 18px 6px 12px;
+    border-radius: 4px;
+}
+
+QMenu::item:selected {
+    background-color: #263a59;
+    color: #f8fafc;
+}
+
+QMenu::item:disabled {
+    color: #64748b;
+}
+
+QMenu::separator {
+    height: 1px;
+    background-color: #2a3447;
+    margin: 4px 8px;
+}
+
+QDialog {
+    background-color: #141923;
+    color: #e5e7eb;
+}
+
+QPlainTextEdit {
+    background-color: #10151e;
+    color: #cbd5e1;
+    border: 1px solid #2a3447;
+    border-radius: 6px;
+    padding: 8px;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: 12px;
 }

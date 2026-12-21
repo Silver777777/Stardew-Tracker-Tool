@@ -40,6 +40,8 @@ class CropRecord:
     dead: bool
     watered: bool
     fertilizer_name: Optional[str]
+    x: int = 0
+    y: int = 0
 
     @property
     def location_label(self) -> str:
@@ -60,6 +62,7 @@ class CropGroup:
     fert_breakdown: Tuple[Tuple[str, int], ...]
     harvest_date: str
     wither_risk: bool
+    tiles: Tuple[Tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -160,6 +163,23 @@ def parse_int(elem: etree._Element, tag: str, default: int = 0) -> int:
         return default
 
 
+def parse_tile_coords(item_elem: etree._Element) -> Tuple[int, int]:
+    vec = item_elem.find("./key/Vector2")
+    if vec is None:
+        return (0, 0)
+    x_raw = vec.findtext("X")
+    y_raw = vec.findtext("Y")
+    try:
+        x = int(float(x_raw.strip())) if x_raw is not None else 0
+    except ValueError:
+        x = 0
+    try:
+        y = int(float(y_raw.strip())) if y_raw is not None else 0
+    except ValueError:
+        y = 0
+    return (x, y)
+
+
 def add_game_days(season: str, day: int, year: int, offset: int) -> Tuple[str, int, int]:
     s_idx = SEASONS.index(season) if season in SEASONS else 0
     total = s_idx * 28 + (day - 1) + offset
@@ -246,6 +266,8 @@ def parse_crop_record(
     location_name: str,
     is_pot: bool,
     db: CropDatabase,
+    x: int = 0,
+    y: int = 0,
 ) -> Optional[CropRecord]:
     crop_elem = hoe_dirt.find("crop")
     if crop_elem is None:
@@ -274,6 +296,8 @@ def parse_crop_record(
             dead=dead,
             watered=watered,
             fertilizer_name=fert_name,
+            x=x,
+            y=y,
         )
 
     raw_harvest = clean_id(crop_elem.findtext("indexOfHarvest"))
@@ -337,6 +361,8 @@ def parse_crop_record(
         dead=dead,
         watered=watered,
         fertilizer_name=fert_name,
+        x=x,
+        y=y,
     )
 
 
@@ -358,13 +384,15 @@ def parse_save(save_path: Path) -> SaveReport:
 
     records: List[CropRecord] = []
     empty_fertilized_tiles: Dict[str, Counter[str]] = defaultdict(Counter)
+    xsi_type_attr = f"{{{XSI_NS}}}type"
 
     for loc_name, loc_elem in iter_locations(root):
-        for hd in loc_elem.xpath(
-            "./terrainFeatures/item/value/TerrainFeature[@xsi:type='HoeDirt']",
-            namespaces=NS,
-        ):
-            rec = parse_crop_record(hd, loc_name, is_pot=False, db=db)
+        for item in loc_elem.findall("./terrainFeatures/item"):
+            hd = item.find("./value/TerrainFeature")
+            if hd is None or hd.get(xsi_type_attr) != "HoeDirt":
+                continue
+            tx, ty = parse_tile_coords(item)
+            rec = parse_crop_record(hd, loc_name, is_pot=False, db=db, x=tx, y=ty)
             if rec is not None:
                 records.append(rec)
             else:
@@ -372,10 +400,10 @@ def parse_save(save_path: Path) -> SaveReport:
                 if fert:
                     empty_fertilized_tiles[loc_name][fert] += 1
 
-        for pot in loc_elem.xpath(
-            "./objects/item/value/Object[@xsi:type='IndoorPot']",
-            namespaces=NS,
-        ):
+        for item in loc_elem.findall("./objects/item"):
+            pot = item.find("./value/Object")
+            if pot is None or pot.get(xsi_type_attr) != "IndoorPot":
+                continue
             hd = pot.find("./hoeDirt")
             if hd is None:
                 continue
@@ -383,7 +411,8 @@ def parse_save(save_path: Path) -> SaveReport:
                 nested = hd.find("./HoeDirt")
                 if nested is not None:
                     hd = nested
-            rec = parse_crop_record(hd, loc_name, is_pot=True, db=db)
+            tx, ty = parse_tile_coords(item)
+            rec = parse_crop_record(hd, loc_name, is_pot=True, db=db, x=tx, y=ty)
             if rec is not None:
                 records.append(rec)
             else:
@@ -455,6 +484,7 @@ def group_crops(
             hs, hd_num, hy = add_game_days(season, day, year, dleft or 0)
             date_str = f"{hs.title()} {hd_num}" + (f" Y{hy}" if hy != year else "")
 
+        tiles = tuple(sorted((r.x, r.y) for r in grp))
         groups.append(
             CropGroup(
                 location_label=sample.location_label if include_location else loc_key,
@@ -469,6 +499,7 @@ def group_crops(
                 fert_breakdown=tuple(f_counter.most_common()),
                 harvest_date=date_str,
                 wither_risk=will_wither_before_harvest(sample, season, day),
+                tiles=tiles,
             )
         )
     return groups
@@ -480,8 +511,9 @@ if __name__ == "__main__":
         print("No Stardew Valley saves found.")
     else:
         rep = parse_with_retry(saves[0])
+        sample_coords = [(r.crop_name, r.x, r.y) for r in rep.living_crops[:3]]
         print(
             f"{rep.farm_label} | {rep.season.title()} {rep.day}, Year {rep.year} | "
             f"Living: {len(rep.living_crops)} | Ready: {rep.ready_count} | "
-            f"Dead: {rep.dead_count} | Parsed in {rep.parse_ms:.0f} ms"
+            f"Dead: {rep.dead_count} | Parsed in {rep.parse_ms:.0f} ms | Sample: {sample_coords}"
         )
