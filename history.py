@@ -1,0 +1,495 @@
+from __future__ import annotations
+
+import sqlite3
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from parser import SaveReport, group_crops
+
+DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "history.db"
+SEASON_ORDER = {"spring": 0, "summer": 1, "fall": 2, "winter": 3}
+
+SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS farms (
+    id          INTEGER PRIMARY KEY,
+    save_key    TEXT NOT NULL UNIQUE,
+    farm_label  TEXT NOT NULL,
+    player_name TEXT NOT NULL,
+    version     TEXT NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS snapshots (
+    id           INTEGER PRIMARY KEY,
+    farm_id      INTEGER NOT NULL REFERENCES farms(id) ON DELETE CASCADE,
+    year         INTEGER NOT NULL,
+    season       TEXT NOT NULL,
+    day          INTEGER NOT NULL,
+    save_mtime   TEXT NOT NULL,
+    living_count INTEGER NOT NULL,
+    dead_count   INTEGER NOT NULL,
+    ready_count  INTEGER NOT NULL,
+    fert_count   INTEGER NOT NULL,
+    dry_count    INTEGER NOT NULL,
+    wither_risk  INTEGER NOT NULL,
+    captured_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(farm_id, year, season, day)
+);
+
+CREATE TABLE IF NOT EXISTS snapshot_crops (
+    id             INTEGER PRIMARY KEY,
+    snapshot_id    INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    location_label TEXT NOT NULL,
+    crop_name      TEXT NOT NULL,
+    qty            INTEGER NOT NULL,
+    dead           INTEGER NOT NULL,
+    days_left      INTEGER,
+    total_days     INTEGER NOT NULL,
+    harvest_date   TEXT NOT NULL,
+    regrow_days    INTEGER NOT NULL,
+    wither_risk    INTEGER NOT NULL,
+    fert_count     INTEGER NOT NULL,
+    dry_count      INTEGER NOT NULL,
+    fert_summary   TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS snapshot_fertilizers (
+    snapshot_id     INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    fertilizer_name TEXT NOT NULL,
+    count           INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, fertilizer_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_snapshots_farm ON snapshots(farm_id);
+CREATE INDEX IF NOT EXISTS idx_snapshot_crops_snap ON snapshot_crops(snapshot_id);
+"""
+
+
+@dataclass(frozen=True)
+class SnapshotSummary:
+    id: int
+    year: int
+    season: str
+    day: int
+    save_mtime: str
+    living_count: int
+    dead_count: int
+    ready_count: int
+    fert_count: int
+    dry_count: int
+    wither_risk: int
+    captured_at: str
+    fertilizers: Dict[str, int] = field(default_factory=dict)
+    living_by_crop: Dict[Tuple[str, str], int] = field(default_factory=dict)
+    dead_by_crop: Dict[Tuple[str, str], int] = field(default_factory=dict)
+
+    @property
+    def date_label(self) -> str:
+        return f"{self.season.title()} {self.day}, Year {self.year}"
+
+    @property
+    def sort_key(self) -> Tuple[int, int, int]:
+        return (self.year, SEASON_ORDER.get(self.season, 4), self.day)
+
+    @property
+    def fert_pct(self) -> float:
+        return (self.fert_count / self.living_count * 100.0) if self.living_count else 0.0
+
+
+@dataclass(frozen=True)
+class CropSnapshotRow:
+    location_label: str
+    crop_name: str
+    qty: int
+    dead: bool
+    days_left: Optional[int]
+    total_days: int
+    harvest_date: str
+    regrow_days: int
+    wither_risk: bool
+    fert_count: int
+    dry_count: int
+    fert_summary: str
+
+
+@dataclass(frozen=True)
+class SnapshotDiff:
+    living_delta: int
+    dead_delta: int
+    ready_delta: int
+    fert_delta: int
+    dry_delta: int
+    wither_delta: int
+    crop_deltas: List[Tuple[str, int]]
+    dead_crop_deltas: List[Tuple[str, int]]
+    fert_deltas: List[Tuple[str, int]]
+
+
+def _crop_display_name(location_label: str, crop_name: str) -> str:
+    return crop_name if location_label == "Farm" else f"{location_label} • {crop_name}"
+
+
+def _dict_deltas(
+    prev_map: Dict[Tuple[str, str], int],
+    curr_map: Dict[Tuple[str, str], int],
+) -> List[Tuple[str, int]]:
+    keys = set(prev_map.keys()) | set(curr_map.keys())
+    changes: List[Tuple[str, int]] = []
+    for loc, crop in keys:
+        diff = curr_map.get((loc, crop), 0) - prev_map.get((loc, crop), 0)
+        if diff != 0:
+            changes.append((_crop_display_name(loc, crop), diff))
+    changes.sort(key=lambda item: (-abs(item[1]), item[0].lower()))
+    return changes
+
+
+def compute_snapshot_diff(
+    prev: Optional[SnapshotSummary],
+    curr: SnapshotSummary,
+) -> Optional[SnapshotDiff]:
+    if prev is None:
+        return None
+
+    fert_keys = set(prev.fertilizers.keys()) | set(curr.fertilizers.keys())
+    fert_deltas: List[Tuple[str, int]] = []
+    for name in fert_keys:
+        diff = curr.fertilizers.get(name, 0) - prev.fertilizers.get(name, 0)
+        if diff != 0:
+            fert_deltas.append((name, diff))
+    fert_deltas.sort(key=lambda item: (-abs(item[1]), item[0].lower()))
+
+    return SnapshotDiff(
+        living_delta=curr.living_count - prev.living_count,
+        dead_delta=curr.dead_count - prev.dead_count,
+        ready_delta=curr.ready_count - prev.ready_count,
+        fert_delta=curr.fert_count - prev.fert_count,
+        dry_delta=curr.dry_count - prev.dry_count,
+        wither_delta=curr.wither_risk - prev.wither_risk,
+        crop_deltas=_dict_deltas(prev.living_by_crop, curr.living_by_crop),
+        dead_crop_deltas=_dict_deltas(prev.dead_by_crop, curr.dead_by_crop),
+        fert_deltas=fert_deltas,
+    )
+
+
+def format_diff_summary(diff: Optional[SnapshotDiff]) -> str:
+    if diff is None:
+        return "First recorded day"
+
+    parts: List[str] = []
+    for label, delta in diff.crop_deltas[:4]:
+        parts.append(f"{delta:+d} {label}")
+    if len(diff.crop_deltas) > 4:
+        parts.append(f"+{len(diff.crop_deltas) - 4} more crops")
+    if diff.dead_delta:
+        parts.append(f"{diff.dead_delta:+d} dead")
+    if not parts:
+        if diff.ready_delta:
+            parts.append(f"{diff.ready_delta:+d} ready")
+        if diff.dry_delta:
+            parts.append(f"{diff.dry_delta:+d} dry")
+        if diff.fert_delta:
+            parts.append(f"{diff.fert_delta:+d} fert")
+        if diff.wither_delta:
+            parts.append(f"{diff.wither_delta:+d} wither risk")
+
+    return ", ".join(parts) if parts else "No changes"
+
+
+class HistoryStore:
+    def __init__(self, db_path: Path = DEFAULT_DB_PATH) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON;")
+        self._conn.execute("PRAGMA journal_mode = WAL;")
+        self._conn.executescript(SCHEMA_SQL)
+
+    @staticmethod
+    def save_key_for_path(save_path: Path) -> str:
+        name = save_path.name
+        return name[:-4] if name.endswith("_old") else name
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def record_report(self, report: SaveReport) -> Optional[int]:
+        """Insert or update a daily snapshot. Skips '_old' backup saves."""
+        if report.is_old_backup:
+            return None
+
+        save_key = self.save_key_for_path(report.save_path)
+        # Keep non-forage living crops + dead crops so totals match SaveReport KPIs
+        crop_records = [r for r in report.records if r.dead or not r.is_forage]
+        farm_records = [r for r in crop_records if r.location == "Farm"]
+        other_records = [r for r in crop_records if r.location != "Farm"]
+        groups = (
+            group_crops(
+                farm_records,
+                report.season,
+                report.day,
+                report.year,
+                include_location=False,
+            )
+            + group_crops(
+                other_records,
+                report.season,
+                report.day,
+                report.year,
+                include_location=True,
+            )
+        )
+
+        living_count = len(report.living_crops)
+        dead_count = report.dead_count
+        ready_count = report.ready_count
+        fert_count = report.fertilized_count
+        dry_count = report.dry_count
+        wither_risk = report.wither_risk_count
+        fert_totals = report.fertilizer_totals
+
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO farms (save_key, farm_label, player_name, version)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(save_key) DO UPDATE SET
+                    farm_label  = excluded.farm_label,
+                    player_name = excluded.player_name,
+                    version     = excluded.version
+                """,
+                (save_key, report.farm_label, report.player_name, report.version),
+            )
+            farm_row = self._conn.execute(
+                "SELECT id FROM farms WHERE save_key = ?", (save_key,)
+            ).fetchone()
+            farm_id = int(farm_row["id"])
+
+            self._conn.execute(
+                """
+                INSERT INTO snapshots (
+                    farm_id, year, season, day, save_mtime,
+                    living_count, dead_count, ready_count,
+                    fert_count, dry_count, wither_risk, captured_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(farm_id, year, season, day) DO UPDATE SET
+                    save_mtime   = excluded.save_mtime,
+                    living_count = excluded.living_count,
+                    dead_count   = excluded.dead_count,
+                    ready_count  = excluded.ready_count,
+                    fert_count   = excluded.fert_count,
+                    dry_count    = excluded.dry_count,
+                    wither_risk  = excluded.wither_risk,
+                    captured_at  = datetime('now')
+                """,
+                (
+                    farm_id,
+                    report.year,
+                    report.season,
+                    report.day,
+                    report.mtime_str,
+                    living_count,
+                    dead_count,
+                    ready_count,
+                    fert_count,
+                    dry_count,
+                    wither_risk,
+                ),
+            )
+            snap_row = self._conn.execute(
+                """
+                SELECT id FROM snapshots
+                WHERE farm_id = ? AND year = ? AND season = ? AND day = ?
+                """,
+                (farm_id, report.year, report.season, report.day),
+            ).fetchone()
+            snapshot_id = int(snap_row["id"])
+
+            self._conn.execute(
+                "DELETE FROM snapshot_crops WHERE snapshot_id = ?", (snapshot_id,)
+            )
+            self._conn.execute(
+                "DELETE FROM snapshot_fertilizers WHERE snapshot_id = ?", (snapshot_id,)
+            )
+
+            self._conn.executemany(
+                """
+                INSERT INTO snapshot_crops (
+                    snapshot_id, location_label, crop_name, qty, dead,
+                    days_left, total_days, harvest_date, regrow_days,
+                    wither_risk, fert_count, dry_count, fert_summary
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        snapshot_id,
+                        g.location_label,
+                        g.crop_name,
+                        g.qty,
+                        1 if g.dead else 0,
+                        g.days_left,
+                        g.total_days,
+                        g.harvest_date,
+                        g.regrow_days,
+                        1 if g.wither_risk else 0,
+                        g.fert_count,
+                        g.dry_count,
+                        " | ".join(f"{cnt} {fname}" for fname, cnt in g.fert_breakdown),
+                    )
+                    for g in groups
+                ],
+            )
+
+            if fert_totals:
+                self._conn.executemany(
+                    """
+                    INSERT INTO snapshot_fertilizers (snapshot_id, fertilizer_name, count)
+                    VALUES (?, ?, ?)
+                    """,
+                    [(snapshot_id, fname, cnt) for fname, cnt in fert_totals.items()],
+                )
+
+        return snapshot_id
+
+    def get_snapshots(self, save_key: str) -> List[SnapshotSummary]:
+        """Return all snapshots for a farm in chronological order (oldest -> newest)."""
+        farm_row = self._conn.execute(
+            "SELECT id FROM farms WHERE save_key = ?", (save_key,)
+        ).fetchone()
+        if farm_row is None:
+            return []
+
+        rows = self._conn.execute(
+            """
+            SELECT * FROM snapshots
+            WHERE farm_id = ?
+            ORDER BY year ASC,
+                CASE season
+                    WHEN 'spring' THEN 0
+                    WHEN 'summer' THEN 1
+                    WHEN 'fall' THEN 2
+                    WHEN 'winter' THEN 3
+                    ELSE 4
+                END ASC,
+                day ASC
+            """,
+            (int(farm_row["id"]),),
+        ).fetchall()
+        if not rows:
+            return []
+
+        snap_ids = [int(r["id"]) for r in rows]
+        placeholders = ",".join("?" for _ in snap_ids)
+
+        living_maps: Dict[int, Dict[Tuple[str, str], int]] = defaultdict(lambda: defaultdict(int))
+        dead_maps: Dict[int, Dict[Tuple[str, str], int]] = defaultdict(lambda: defaultdict(int))
+        for cr in self._conn.execute(
+            f"""
+            SELECT snapshot_id, location_label, crop_name, qty, dead
+            FROM snapshot_crops
+            WHERE snapshot_id IN ({placeholders})
+            """,
+            snap_ids,
+        ):
+            sid = int(cr["snapshot_id"])
+            key = (str(cr["location_label"]), str(cr["crop_name"]))
+            if cr["dead"]:
+                dead_maps[sid][key] += int(cr["qty"])
+            else:
+                living_maps[sid][key] += int(cr["qty"])
+
+        fert_maps: Dict[int, Dict[str, int]] = defaultdict(dict)
+        for fr in self._conn.execute(
+            f"""
+            SELECT snapshot_id, fertilizer_name, count
+            FROM snapshot_fertilizers
+            WHERE snapshot_id IN ({placeholders})
+            """,
+            snap_ids,
+        ):
+            fert_maps[int(fr["snapshot_id"])][str(fr["fertilizer_name"])] = int(fr["count"])
+
+        return [
+            SnapshotSummary(
+                id=int(r["id"]),
+                year=int(r["year"]),
+                season=str(r["season"]),
+                day=int(r["day"]),
+                save_mtime=str(r["save_mtime"]),
+                living_count=int(r["living_count"]),
+                dead_count=int(r["dead_count"]),
+                ready_count=int(r["ready_count"]),
+                fert_count=int(r["fert_count"]),
+                dry_count=int(r["dry_count"]),
+                wither_risk=int(r["wither_risk"]),
+                captured_at=str(r["captured_at"]),
+                fertilizers=fert_maps.get(int(r["id"]), {}),
+                living_by_crop=dict(living_maps.get(int(r["id"]), {})),
+                dead_by_crop=dict(dead_maps.get(int(r["id"]), {})),
+            )
+            for r in rows
+        ]
+
+    def get_snapshot_crops(self, snapshot_id: int) -> List[CropSnapshotRow]:
+        rows = self._conn.execute(
+            """
+            SELECT location_label, crop_name, qty, dead, days_left,
+                   total_days, harvest_date, regrow_days, wither_risk,
+                   fert_count, dry_count, fert_summary
+            FROM snapshot_crops
+            WHERE snapshot_id = ?
+            ORDER BY dead ASC,
+                CASE WHEN location_label = 'Farm' THEN 0 ELSE 1 END ASC,
+                location_label ASC,
+                COALESCE(days_left, 9999) ASC,
+                crop_name ASC
+            """,
+            (snapshot_id,),
+        ).fetchall()
+        return [
+            CropSnapshotRow(
+                location_label=str(r["location_label"]),
+                crop_name=str(r["crop_name"]),
+                qty=int(r["qty"]),
+                dead=bool(r["dead"]),
+                days_left=int(r["days_left"]) if r["days_left"] is not None else None,
+                total_days=int(r["total_days"]),
+                harvest_date=str(r["harvest_date"]),
+                regrow_days=int(r["regrow_days"]),
+                wither_risk=bool(r["wither_risk"]),
+                fert_count=int(r["fert_count"]),
+                dry_count=int(r["dry_count"]),
+                fert_summary=str(r["fert_summary"]),
+            )
+            for r in rows
+        ]
+
+
+if __name__ == "__main__":
+    from parser import find_save_files, parse_with_retry
+
+    saves = find_save_files()
+    if not saves:
+        print("No Stardew Valley saves found.")
+    else:
+        rep = parse_with_retry(saves[0])
+        store = HistoryStore()
+        try:
+            snap_id = store.record_report(rep)
+            snaps = store.get_snapshots(store.save_key_for_path(rep.save_path))
+            print(f"DB: {store.db_path} | Saved id={snap_id} | Total days={len(snaps)}")
+            if snaps:
+                latest = snaps[-1]
+                print(
+                    f"Latest: {latest.date_label} | Living={latest.living_count} | "
+                    f"Ready={latest.ready_count} | Fert={latest.fert_count} | "
+                    f"Dead={latest.dead_count}"
+                )
+        finally:
+            store.close()

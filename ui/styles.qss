@@ -3,7 +3,8 @@ QMainWindow,
 QWidget#root-widget,
 QWidget#summary-content,
 QWidget#farm-tab,
-QWidget#other-tab {
+QWidget#other-tab,
+QWidget#history-tab {
     background-color: #141923;
     color: #e5e7eb;
     font-family: "Segoe UI", "Inter", sans-serif;

@@ -58,11 +58,18 @@ from parser import (
     parse_with_retry,
 )
 from watcher import SaveWatcher
+from history import (
+    HistoryStore,
+    SnapshotSummary,
+    compute_snapshot_diff,
+    format_diff_summary,
+)
 
 ROLE_PROGRESS = Qt.ItemDataRole.UserRole + 1
 ROLE_TILES = Qt.ItemDataRole.UserRole + 2
 ROLE_CROP_KEY = Qt.ItemDataRole.UserRole + 3
 ROLE_LABEL = Qt.ItemDataRole.UserRole + 4
+ROLE_SNAPSHOT_ID = Qt.ItemDataRole.UserRole + 5
 
 STYLES_PATH = Path(__file__).resolve().parent / "styles.qss"
 
@@ -532,8 +539,14 @@ class StardewTrackerMainWindow(QMainWindow):
             "schedule": (-1, Qt.SortOrder.AscendingOrder),
             "farm": (-1, Qt.SortOrder.AscendingOrder),
             "other": (-1, Qt.SortOrder.AscendingOrder),
+            "history": (-1, Qt.SortOrder.AscendingOrder),
+            "history_crops": (-1, Qt.SortOrder.AscendingOrder),
         }
 
+        self._history = HistoryStore()
+        self._current_save_key: Optional[str] = None
+        self._history_snapshots: List[SnapshotSummary] = []
+        self._history_prev_map: Dict[int, Optional[SnapshotSummary]] = {}
         self._build_ui()
         self._setup_shortcuts()
         self._init_saves(initial_save)
@@ -557,12 +570,13 @@ class StardewTrackerMainWindow(QMainWindow):
         self.tabs.addTab(self._build_summary_tab(), "Summary  (Ctrl+1)")
         self.tabs.addTab(self._build_farm_tab(), "Farm  (Ctrl+2)")
         self.tabs.addTab(self._build_other_tab(), "Island && Other  (Ctrl+3)")
+        self.tabs.addTab(self._build_history_tab(), "History  (Ctrl+4)")
         main_layout.addWidget(self.tabs, stretch=1)
 
         status = QStatusBar()
         self.setStatusBar(status)
         self._shortcuts_hint = QLabel(
-            "Ctrl+1/2/3 Tabs  •  F5 / Ctrl+R Refresh  •  Ctrl+O Browse  •  Ctrl+Q Quit"
+            "Ctrl+1/2/3/4 Tabs  •  F5 / Ctrl+R Refresh  •  Ctrl+O Browse  •  Ctrl+Q Quit"
         )
         self._shortcuts_hint.setStyleSheet("color: #6b7280; padding-right: 6px;")
         status.addPermanentWidget(self._shortcuts_hint)
@@ -846,6 +860,459 @@ class StardewTrackerMainWindow(QMainWindow):
         layout.addWidget(self.other_table, stretch=1)
         return tab
 
+    def _build_history_tab(self) -> QWidget:
+        tab = QWidget()
+        tab.setObjectName("history-tab")
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        top_row = QHBoxLayout()
+        self.history_farm_lbl = QLabel("History snapshots will appear here once a save is loaded.")
+        self.history_farm_lbl.setObjectName("meta-line")
+        self.history_farm_lbl.setTextFormat(Qt.TextFormat.RichText)
+        top_row.addWidget(self.history_farm_lbl)
+        top_row.addStretch(1)
+        layout.addLayout(top_row)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(8)
+
+        self.history_year_combo = _ChevronComboBox()
+        self.history_year_combo.setMinimumWidth(115)
+        self.history_year_combo.addItem("All Years", None)
+        self.history_year_combo.currentIndexChanged.connect(
+            lambda _idx: self._populate_history_table()
+        )
+        controls.addWidget(self.history_year_combo)
+
+        self.history_season_combo = _ChevronComboBox()
+        self.history_season_combo.setMinimumWidth(130)
+        self.history_season_combo.addItem("All Seasons", None)
+        for season_key in ("spring", "summer", "fall", "winter"):
+            self.history_season_combo.addItem(season_key.title(), season_key)
+        self.history_season_combo.currentIndexChanged.connect(
+            lambda _idx: self._populate_history_table()
+        )
+        controls.addWidget(self.history_season_combo)
+
+        self.history_all_time_btn = QPushButton("All Time")
+        self.history_all_time_btn.setToolTip("Reset filters to show all recorded days")
+        self.history_all_time_btn.setEnabled(False)
+        self.history_all_time_btn.clicked.connect(self._reset_history_filters)
+        controls.addWidget(self.history_all_time_btn)
+
+        controls.addStretch(1)
+
+        self.history_count_lbl = QLabel("0 days")
+        self.history_count_lbl.setObjectName("count-label")
+        self.history_count_lbl.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        controls.addWidget(self.history_count_lbl)
+        layout.addLayout(controls)
+
+        self.history_table = self._make_table(
+            "history",
+            [
+                "Date",
+                "Living",
+                "Ready",
+                "Fertilized",
+                "Dry",
+                "Dead",
+                "Wither Risk",
+                "Changes vs Prev Day",
+            ],
+            stretch_col=7,
+            fixed_widths={0: 150, 3: 140},
+        )
+        self.history_table.setMinimumHeight(150)
+        self.history_table.itemSelectionChanged.connect(self._on_history_selection_changed)
+        layout.addWidget(self.history_table, stretch=2)
+
+        self.history_detail_title = QLabel("Day Details")
+        self.history_detail_title.setObjectName("section-title")
+        layout.addWidget(self.history_detail_title)
+
+        diff_box = QFrame()
+        diff_box.setObjectName("info-box")
+        diff_layout = QVBoxLayout(diff_box)
+        diff_layout.setContentsMargins(12, 9, 12, 9)
+        self.history_diff_lbl = QLabel("Select a day above to view details and changes.")
+        self.history_diff_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.history_diff_lbl.setWordWrap(True)
+        diff_layout.addWidget(self.history_diff_lbl)
+        layout.addWidget(diff_box)
+
+        self.history_crops_table = self._make_table(
+            "history_crops",
+            [
+                "Location",
+                "Crop",
+                "Qty",
+                "Status / Harvest",
+                "Fert.",
+                "Dry",
+                "Fertilizer Details",
+            ],
+            stretch_col=6,
+            fixed_widths={0: 135, 1: 150, 3: 155},
+        )
+        self.history_crops_table.setMinimumHeight(150)
+        layout.addWidget(self.history_crops_table, stretch=3)
+        return tab
+
+    def _render_history_tab(self, farm_label: str, is_old_backup: bool = False) -> None:
+        note = " <span style='color:#f87171'>('_old' backup is not recorded)</span>" if is_old_backup else ""
+        self.history_farm_lbl.setText(
+            f"Recorded daily 6:00 AM snapshots for <b>{html.escape(farm_label)}</b>{note}"
+        )
+
+        if not self._current_save_key:
+            self._history_snapshots = []
+            self._history_prev_map = {}
+            self.history_year_combo.blockSignals(True)
+            self.history_year_combo.clear()
+            self.history_year_combo.addItem("All Years", None)
+            self.history_year_combo.blockSignals(False)
+            self.history_all_time_btn.setEnabled(False)
+            self.history_table.setRowCount(0)
+            self.history_crops_table.setRowCount(0)
+            self.history_count_lbl.setText("0 days")
+            return
+
+        try:
+            snapshots = self._history.get_snapshots(self._current_save_key)
+        except Exception as exc:
+            self.statusBar().showMessage(f"Failed to read history: {exc}", 5000)
+            return
+
+        self._history_snapshots = snapshots
+        self._history_prev_map = {}
+        for idx, snap in enumerate(snapshots):
+            self._history_prev_map[snap.id] = snapshots[idx - 1] if idx > 0 else None
+
+        prev_year = self.history_year_combo.currentData()
+        years = sorted({s.year for s in snapshots})
+        self.history_year_combo.blockSignals(True)
+        self.history_year_combo.clear()
+        self.history_year_combo.addItem("All Years", None)
+        for y in years:
+            self.history_year_combo.addItem(f"Year {y}", y)
+        y_idx = self.history_year_combo.findData(prev_year) if prev_year is not None else 0
+        self.history_year_combo.setCurrentIndex(y_idx if y_idx >= 0 else 0)
+        self.history_year_combo.blockSignals(False)
+
+        self._populate_history_table()
+
+    def _reset_history_filters(self) -> None:
+        self.history_year_combo.blockSignals(True)
+        self.history_season_combo.blockSignals(True)
+        self.history_year_combo.setCurrentIndex(0)
+        self.history_season_combo.setCurrentIndex(0)
+        self.history_year_combo.blockSignals(False)
+        self.history_season_combo.blockSignals(False)
+        self._populate_history_table()
+
+    def _populate_history_table(self) -> None:
+        sel_year = self.history_year_combo.currentData()
+        sel_season = self.history_season_combo.currentData()
+        is_all_time = sel_year is None and sel_season is None
+        self.history_all_time_btn.setEnabled(not is_all_time)
+
+        filtered = [
+            s
+            for s in self._history_snapshots
+            if (sel_year is None or s.year == sel_year)
+            and (sel_season is None or s.season == sel_season)
+        ]
+
+        prev_selected_id: Optional[int] = None
+        selected = self.history_table.selectedItems()
+        if selected:
+            item0 = self.history_table.item(selected[0].row(), 0)
+            if item0 is not None:
+                val = item0.data(ROLE_SNAPSHOT_ID)
+                if isinstance(val, int):
+                    prev_selected_id = val
+
+        tbl = self.history_table
+        tbl.blockSignals(True)
+        tbl.setRowCount(0)
+
+        def fmt_with_delta(val: int, delta: Optional[int]) -> str:
+            if delta is None or delta == 0:
+                return str(val)
+            return f"{val} ({delta:+d})"
+
+        latest_id = self._history_snapshots[-1].id if self._history_snapshots else None
+
+        # Newest matching day on top by default
+        for row_idx, snap in enumerate(reversed(filtered)):
+            prev_snap = self._history_prev_map[snap.id]
+            diff = compute_snapshot_diff(prev_snap, snap)
+            summary_text = format_diff_summary(diff)
+            fert_text = f"{snap.fert_count}/{snap.living_count} ({snap.fert_pct:.1f}%)"
+
+            date_item = _SortableItem(
+                snap.date_label,
+                sort_key=snap.sort_key,
+                color=COLOR_WHITE,
+                bold=(snap.id == latest_id),
+            )
+            date_item.setData(ROLE_SNAPSHOT_ID, snap.id)
+
+            tbl.insertRow(row_idx)
+            tbl.setItem(row_idx, 0, date_item)
+            tbl.setItem(
+                row_idx,
+                1,
+                _SortableItem(
+                    fmt_with_delta(snap.living_count, diff.living_delta if diff else None),
+                    sort_key=snap.living_count,
+                    color=COLOR_WHITE,
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                row_idx,
+                2,
+                _SortableItem(
+                    fmt_with_delta(snap.ready_count, diff.ready_delta if diff else None),
+                    sort_key=snap.ready_count,
+                    color=COLOR_GREEN if snap.ready_count else COLOR_DIM,
+                    bold=bool(snap.ready_count),
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                row_idx,
+                3,
+                _SortableItem(
+                    fert_text,
+                    sort_key=snap.fert_pct,
+                    color=COLOR_MAGENTA if snap.fert_count else COLOR_DIM,
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                row_idx,
+                4,
+                _SortableItem(
+                    str(snap.dry_count),
+                    sort_key=snap.dry_count,
+                    color=COLOR_YELLOW if snap.dry_count else COLOR_DIM,
+                    bold=bool(snap.dry_count),
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                row_idx,
+                5,
+                _SortableItem(
+                    fmt_with_delta(snap.dead_count, diff.dead_delta if diff else None),
+                    sort_key=snap.dead_count,
+                    color=COLOR_RED if snap.dead_count else COLOR_DIM,
+                    bold=bool(snap.dead_count),
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                row_idx,
+                6,
+                _SortableItem(
+                    str(snap.wither_risk),
+                    sort_key=snap.wither_risk,
+                    color=COLOR_RED if snap.wither_risk else COLOR_DIM,
+                    bold=bool(snap.wither_risk),
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                row_idx,
+                7,
+                _SortableItem(
+                    summary_text,
+                    sort_key=summary_text.lower(),
+                    color=COLOR_CYAN if diff is not None else COLOR_DIM,
+                ),
+            )
+
+        self._apply_saved_sort("history", tbl)
+
+        target_row = 0 if tbl.rowCount() > 0 else -1
+        if prev_selected_id is not None:
+            for r in range(tbl.rowCount()):
+                it = tbl.item(r, 0)
+                if it is not None and it.data(ROLE_SNAPSHOT_ID) == prev_selected_id:
+                    target_row = r
+                    break
+
+        if target_row >= 0:
+            tbl.selectRow(target_row)
+        tbl.blockSignals(False)
+
+        total = len(self._history_snapshots)
+        shown = len(filtered)
+        if shown == 0:
+            self.history_count_lbl.setText(
+                f"0 of {total} day{'s' if total != 1 else ''}" if total else "0 days"
+            )
+        else:
+            peak = max(s.living_count for s in filtered)
+            if is_all_time:
+                self.history_count_lbl.setText(
+                    f"{shown} day{'s' if shown != 1 else ''}  •  Peak {peak} living"
+                )
+            else:
+                self.history_count_lbl.setText(
+                    f"{shown} of {total} day{'s' if total != 1 else ''}  •  Peak {peak} living"
+                )
+
+        self._on_history_selection_changed()
+        if shown == 0 and total > 0:
+            self.history_diff_lbl.setText(
+                "<span style='color:#8b95a5'>No recorded days match the selected Year / Season filter.</span>"
+            )
+            
+    def _on_history_selection_changed(self) -> None:
+        selected = self.history_table.selectedItems()
+        if not selected:
+            self.history_detail_title.setText("Day Details")
+            self.history_diff_lbl.setText(
+                "<span style='color:#8b95a5'>Select a day above to view details and changes.</span>"
+            )
+            self.history_crops_table.setRowCount(0)
+            return
+
+        item0 = self.history_table.item(selected[0].row(), 0)
+        snap_id = item0.data(ROLE_SNAPSHOT_ID) if item0 is not None else None
+        snap = next((s for s in self._history_snapshots if s.id == snap_id), None)
+        if snap is None:
+            return
+
+        prev_snap = self._history_prev_map.get(snap.id)
+        diff = compute_snapshot_diff(prev_snap, snap)
+        self.history_detail_title.setText(f"Details — {snap.date_label}")
+
+        if prev_snap is None or diff is None:
+            self.history_diff_lbl.setText(
+                "<span style='color:#9ca3af'>First recorded snapshot for this farm. "
+                "Keep playing and sleep in-game to compare future days automatically.</span>"
+            )
+        else:
+            lines: List[str] = [
+                f"<b>Compared to {html.escape(prev_snap.date_label)}:</b>  "
+                f"Living <b>{diff.living_delta:+d}</b>  •  "
+                f"Ready <b>{diff.ready_delta:+d}</b>  •  "
+                f"Fertilized <b>{diff.fert_delta:+d}</b>  •  "
+                f"Dry <b>{diff.dry_delta:+d}</b>  •  "
+                f"Dead <b>{diff.dead_delta:+d}</b>"
+            ]
+            if diff.crop_deltas:
+                crops_html = ", ".join(
+                    f"<span style='color:{'#3ddc84' if d > 0 else '#facc15'}'>{d:+d}</span> {html.escape(name)}"
+                    for name, d in diff.crop_deltas
+                )
+                lines.append(f"<b>Living crops:</b> {crops_html}")
+            if diff.dead_crop_deltas:
+                dead_html = ", ".join(
+                    f"<span style='color:#f87171'>{d:+d}</span> {html.escape(name)}"
+                    for name, d in diff.dead_crop_deltas
+                )
+                lines.append(f"<b>Dead crops:</b> {dead_html}")
+            if diff.fert_deltas:
+                fert_html = ", ".join(
+                    f"<span style='color:#c084fc'>{d:+d}</span> {html.escape(name)}"
+                    for name, d in diff.fert_deltas
+                )
+                lines.append(f"<b>Fertilizers:</b> {fert_html}")
+            self.history_diff_lbl.setText("<br>".join(lines))
+
+        try:
+            rows = self._history.get_snapshot_crops(snap.id)
+        except Exception as exc:
+            self.statusBar().showMessage(f"Failed to load crop rows: {exc}", 5000)
+            return
+
+        tbl = self.history_crops_table
+        tbl.setRowCount(0)
+        for r_idx, cr in enumerate(rows):
+            if cr.dead:
+                status_text = "DEAD"
+                status_color = COLOR_RED
+                status_sort = (2, 9999, cr.crop_name.lower())
+                status_bold = True
+            elif cr.days_left == 0:
+                status_text = f"{cr.harvest_date} — READY"
+                status_color = COLOR_GREEN
+                status_sort = (0, 0, cr.crop_name.lower())
+                status_bold = True
+            else:
+                d = cr.days_left or 0
+                status_text = f"{cr.harvest_date} ({d}d left)"
+                status_color = COLOR_CYAN
+                status_sort = (1, d, cr.crop_name.lower())
+                status_bold = False
+
+            fert_details = cr.fert_summary if cr.fert_summary else "no fertilizer"
+            if cr.wither_risk:
+                fert_details = f"WITHER RISK! • {fert_details}"
+
+            tbl.insertRow(r_idx)
+            tbl.setItem(r_idx, 0, _SortableItem(cr.location_label, color=COLOR_CYAN))
+            tbl.setItem(r_idx, 1, _SortableItem(cr.crop_name, color=COLOR_WHITE, bold=True))
+            tbl.setItem(
+                r_idx,
+                2,
+                _SortableItem(
+                    str(cr.qty),
+                    sort_key=cr.qty,
+                    color=COLOR_WHITE if not cr.dead else COLOR_RED,
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                r_idx,
+                3,
+                _SortableItem(status_text, sort_key=status_sort, color=status_color, bold=status_bold),
+            )
+            tbl.setItem(
+                r_idx,
+                4,
+                _SortableItem(
+                    str(cr.fert_count),
+                    sort_key=cr.fert_count,
+                    color=COLOR_MAGENTA if cr.fert_count else COLOR_DIM,
+                    bold=bool(cr.fert_count),
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                r_idx,
+                5,
+                _SortableItem(
+                    str(cr.dry_count),
+                    sort_key=cr.dry_count,
+                    color=COLOR_YELLOW if cr.dry_count else COLOR_DIM,
+                    bold=bool(cr.dry_count),
+                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            tbl.setItem(
+                r_idx,
+                6,
+                _SortableItem(
+                    fert_details,
+                    sort_key=fert_details.lower(),
+                    color=COLOR_RED if cr.wither_risk else (COLOR_MAGENTA if cr.fert_summary else COLOR_DIM),
+                    bold=cr.wither_risk,
+                ),
+            )
+
+        self._apply_saved_sort("history_crops", tbl)
+
     def _make_table(
         self,
         table_key: str,
@@ -899,6 +1366,7 @@ class StardewTrackerMainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+R"), self, activated=self._on_refresh_clicked)
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self._on_browse_clicked)
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.close)
+        QShortcut(QKeySequence("Ctrl+4"), self, activated=lambda: self.tabs.setCurrentIndex(3))
 
     # ===== Save Selection & Watcher Management =====
 
@@ -1366,6 +1834,13 @@ class StardewTrackerMainWindow(QMainWindow):
         self._render_schedule_table()
         self._render_farm_table()
         self._render_other_table()
+        self._current_save_key = self._history.save_key_for_path(report.save_path)
+        try:
+            if not report.is_old_backup:
+                self._history.record_report(report)
+        except Exception as exc:
+            self.statusBar().showMessage(f"History save failed: {exc}", 5000)
+        self._render_history_tab(report.farm_label, is_old_backup=report.is_old_backup)
 
         if auto_reloaded:
             self.statusBar().showMessage(
@@ -1779,6 +2254,7 @@ class StardewTrackerMainWindow(QMainWindow):
             self._closing = True
             self._signals.blockSignals(True)
         self._stop_watcher()
+        self._history.close()
         event.accept()
 
 
