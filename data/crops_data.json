@@ -1,0 +1,420 @@
+{
+    "fertilizers": {
+        "368": "Basic Fertilizer",
+        "369": "Quality Fertilizer",
+        "919": "Deluxe Fertilizer",
+        "370": "Basic Retaining Soil",
+        "371": "Quality Retaining Soil",
+        "920": "Deluxe Retaining Soil",
+        "465": "Speed-Gro",
+        "466": "Deluxe Speed-Gro",
+        "918": "Hyper Speed-Gro"
+    },
+    "crops": {
+        "597": {
+            "name": "Blue Jazz",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "Carrot": {
+            "name": "Carrot",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "190": {
+            "name": "Cauliflower",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "433": {
+            "name": "Coffee Bean",
+            "seasons": [
+                "spring",
+                "summer"
+            ]
+        },
+        "248": {
+            "name": "Garlic",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "188": {
+            "name": "Green Bean",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "250": {
+            "name": "Kale",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "24": {
+            "name": "Parsnip",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "192": {
+            "name": "Potato",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "252": {
+            "name": "Rhubarb",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "400": {
+            "name": "Strawberry",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "591": {
+            "name": "Tulip",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "271": {
+            "name": "Unmilled Rice",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "258": {
+            "name": "Blueberry",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "270": {
+            "name": "Corn",
+            "seasons": [
+                "summer",
+                "fall"
+            ]
+        },
+        "304": {
+            "name": "Hops",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "260": {
+            "name": "Hot Pepper",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "254": {
+            "name": "Melon",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "376": {
+            "name": "Poppy",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "264": {
+            "name": "Radish",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "266": {
+            "name": "Red Cabbage",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "268": {
+            "name": "Starfruit",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "593": {
+            "name": "Summer Spangle",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "SummerSquash": {
+            "name": "Summer Squash",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "421": {
+            "name": "Sunflower",
+            "seasons": [
+                "summer",
+                "fall"
+            ]
+        },
+        "256": {
+            "name": "Tomato",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "262": {
+            "name": "Wheat",
+            "seasons": [
+                "summer",
+                "fall"
+            ]
+        },
+        "300": {
+            "name": "Amaranth",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "274": {
+            "name": "Artichoke",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "284": {
+            "name": "Beet",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "278": {
+            "name": "Bok Choy",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "Broccoli": {
+            "name": "Broccoli",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "282": {
+            "name": "Cranberries",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "272": {
+            "name": "Eggplant",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "595": {
+            "name": "Fairy Rose",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "398": {
+            "name": "Grape",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "276": {
+            "name": "Pumpkin",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "280": {
+            "name": "Yam",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "Powdermelon": {
+            "name": "Powdermelon",
+            "seasons": [
+                "winter"
+            ]
+        },
+        "454": {
+            "name": "Ancient Fruit",
+            "seasons": [
+                "spring",
+                "summer",
+                "fall"
+            ]
+        },
+        "90": {
+            "name": "Cactus Fruit",
+            "seasons": [
+                "spring",
+                "summer",
+                "fall",
+                "winter"
+            ]
+        },
+        "771": {
+            "name": "Fiber",
+            "seasons": [
+                "spring",
+                "summer",
+                "fall",
+                "winter"
+            ]
+        },
+        "832": {
+            "name": "Pineapple",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "889": {
+            "name": "Qi Fruit",
+            "seasons": [
+                "spring",
+                "summer",
+                "fall",
+                "winter"
+            ]
+        },
+        "417": {
+            "name": "Sweet Gem Berry",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "830": {
+            "name": "Taro Root",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "815": {
+            "name": "Tea Leaves",
+            "seasons": [
+                "spring",
+                "summer",
+                "fall"
+            ]
+        },
+        "16": {
+            "name": "Wild Horseradish",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "18": {
+            "name": "Daffodil",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "20": {
+            "name": "Leek",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "22": {
+            "name": "Dandelion",
+            "seasons": [
+                "spring"
+            ]
+        },
+        "396": {
+            "name": "Spice Berry",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "402": {
+            "name": "Sweet Pea",
+            "seasons": [
+                "summer"
+            ]
+        },
+        "404": {
+            "name": "Common Mushroom",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "406": {
+            "name": "Wild Plum",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "408": {
+            "name": "Hazelnut",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "410": {
+            "name": "Blackberry",
+            "seasons": [
+                "fall"
+            ]
+        },
+        "412": {
+            "name": "Winter Root",
+            "seasons": [
+                "winter"
+            ]
+        },
+        "414": {
+            "name": "Crystal Fruit",
+            "seasons": [
+                "winter"
+            ]
+        },
+        "416": {
+            "name": "Snow Yam",
+            "seasons": [
+                "winter"
+            ]
+        },
+        "418": {
+            "name": "Crocus",
+            "seasons": [
+                "winter"
+            ]
+        }
+    },
+    "regrow_days": {
+        "188": 3,
+        "256": 4,
+        "258": 4,
+        "260": 3,
+        "270": 4,
+        "272": 5,
+        "282": 5,
+        "304": 1,
+        "398": 3,
+        "400": 4,
+        "433": 2,
+        "454": 7,
+        "90": 3,
+        "832": 7,
+        "SummerSquash": 3,
+        "Broccoli": 4
+    },
+    "forage_crops": {
+        "1": "Spring Onion (Forage)",
+        "2": "Ginger (Forage)"
+    }
+}

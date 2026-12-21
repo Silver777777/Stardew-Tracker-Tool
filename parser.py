@@ -1,0 +1,487 @@
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional, Tuple
+
+from lxml import etree
+
+XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
+NS = {"xsi": XSI_NS}
+SEASONS = ("spring", "summer", "fall", "winter")
+DATA_FILE = Path(__file__).resolve().parent / "data" / "crops_data.json"
+XML_PARSER = etree.XMLParser(huge_tree=True, resolve_entities=False, no_network=True)
+
+
+@dataclass(frozen=True)
+class CropDatabase:
+    fertilizers: Dict[str, str]
+    crops: Dict[str, Tuple[str, Tuple[str, ...]]]
+    regrow_days: Dict[str, int]
+    forage_crops: Dict[str, str]
+
+
+@dataclass(frozen=True)
+class CropRecord:
+    location: str
+    is_pot: bool
+    is_forage: bool
+    crop_name: str
+    valid_seasons: Tuple[str, ...]
+    days_left: Optional[int]  # None if dead
+    total_days: int
+    regrow_days: int
+    dead: bool
+    watered: bool
+    fertilizer_name: Optional[str]
+
+    @property
+    def location_label(self) -> str:
+        return f"{self.location} (Garden Pots)" if self.is_pot else self.location
+
+
+@dataclass(frozen=True)
+class CropGroup:
+    location_label: str
+    crop_name: str
+    qty: int
+    days_left: Optional[int]
+    total_days: int
+    regrow_days: int
+    dead: bool
+    dry_count: int
+    fert_count: int
+    fert_breakdown: Tuple[Tuple[str, int], ...]
+    harvest_date: str
+    wither_risk: bool
+
+
+@dataclass(frozen=True)
+class SaveReport:
+    save_path: Path
+    farm_name: str
+    player_name: str
+    season: str
+    day: int
+    year: int
+    version: str
+    mtime_str: str
+    parse_ms: float
+    records: List[CropRecord]
+    empty_fertilized_tiles: Dict[str, Counter[str]]
+
+    @property
+    def farm_label(self) -> str:
+        if self.farm_name.lower().endswith("farm"):
+            return self.farm_name
+        return f"{self.farm_name}'s Farm"
+
+    @property
+    def is_old_backup(self) -> bool:
+        return self.save_path.name.endswith("_old")
+
+    @property
+    def living_crops(self) -> List[CropRecord]:
+        return [r for r in self.records if not r.dead and not r.is_forage]
+
+    @property
+    def dead_count(self) -> int:
+        return sum(1 for r in self.records if r.dead)
+
+    @property
+    def ready_count(self) -> int:
+        return sum(1 for r in self.living_crops if r.days_left == 0)
+
+    @property
+    def fertilized_count(self) -> int:
+        return sum(1 for r in self.living_crops if r.fertilizer_name is not None)
+
+    @property
+    def dry_count(self) -> int:
+        return sum(
+            1 for r in self.living_crops if (r.days_left or 0) > 0 and not r.watered
+        )
+
+    @property
+    def wither_risk_count(self) -> int:
+        return sum(
+            1
+            for r in self.living_crops
+            if will_wither_before_harvest(r, self.season, self.day)
+        )
+
+    @property
+    def fertilizer_totals(self) -> Counter[str]:
+        return Counter(
+            r.fertilizer_name for r in self.living_crops if r.fertilizer_name
+        )
+
+
+@lru_cache(maxsize=1)
+def load_crop_db(path: Path = DATA_FILE) -> CropDatabase:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    crops: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+        cid: (entry["name"], tuple(entry.get("seasons", ())))
+        for cid, entry in raw.get("crops", {}).items()
+    }
+    return CropDatabase(
+        fertilizers={k: str(v) for k, v in raw.get("fertilizers", {}).items()},
+        crops=crops,
+        regrow_days={k: int(v) for k, v in raw.get("regrow_days", {}).items()},
+        forage_crops={k: str(v) for k, v in raw.get("forage_crops", {}).items()},
+    )
+
+
+def clean_id(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    s = raw.strip()
+    return s[3:] if s.startswith("(O)") else s
+
+
+def parse_bool(elem: etree._Element, tag: str) -> bool:
+    txt = elem.findtext(tag)
+    return txt is not None and txt.strip().lower() == "true"
+
+
+def parse_int(elem: etree._Element, tag: str, default: int = 0) -> int:
+    txt = elem.findtext(tag)
+    if txt is None:
+        return default
+    try:
+        return int(txt.strip())
+    except ValueError:
+        return default
+
+
+def add_game_days(season: str, day: int, year: int, offset: int) -> Tuple[str, int, int]:
+    s_idx = SEASONS.index(season) if season in SEASONS else 0
+    total = s_idx * 28 + (day - 1) + offset
+    new_year = year + (total // 112)
+    rem = total % 112
+    return SEASONS[rem // 28], (rem % 28) + 1, new_year
+
+
+def will_wither_before_harvest(rec: CropRecord, season: str, day: int) -> bool:
+    if rec.dead or rec.days_left is None or rec.days_left == 0:
+        return False
+    if rec.is_pot or rec.location == "Greenhouse" or rec.location.startswith("Island"):
+        return False
+    if day + rec.days_left <= 28 or not rec.valid_seasons:
+        return False
+
+    s_idx = SEASONS.index(season) if season in SEASONS else 0
+    seasons_crossed = (day + rec.days_left - 1) // 28
+    for step in range(1, seasons_crossed + 1):
+        if SEASONS[(s_idx + step) % 4] not in rec.valid_seasons:
+            return True
+    return False
+
+
+def get_default_save_dirs() -> List[Path]:
+    dirs: List[Path] = []
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            dirs.append(Path(appdata) / "StardewValley" / "Saves")
+    else:
+        home = Path.home()
+        dirs.extend(
+            [
+                home / ".config" / "StardewValley" / "Saves",
+                home / ".var" / "app" / "com.valvesoftware.Steam" / ".config" / "StardewValley" / "Saves",
+                home / "Library" / "Application Support" / "StardewValley" / "Saves",
+            ]
+        )
+    return [d for d in dirs if d.is_dir()]
+
+
+def find_save_files() -> List[Path]:
+    saves: List[Path] = []
+    for base in get_default_save_dirs():
+        for folder in base.iterdir():
+            if not folder.is_dir():
+                continue
+            main_save = folder / folder.name
+            if main_save.is_file():
+                saves.append(main_save)
+    saves.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return saves
+
+
+def iter_locations(root: etree._Element) -> Iterator[Tuple[str, etree._Element]]:
+    def walk(loc_elem: etree._Element, display_name: str) -> Iterator[Tuple[str, etree._Element]]:
+        yield display_name, loc_elem
+        for bld in loc_elem.findall("./buildings/Building"):
+            indoors = bld.find("indoors")
+            if indoors is not None:
+                bname = (
+                    indoors.findtext("uniqueName")
+                    or bld.findtext("buildingType")
+                    or indoors.findtext("name")
+                    or "Building"
+                )
+                yield from walk(indoors, bname)
+
+    for loc in root.findall("./locations/GameLocation"):
+        loc_name = (loc.findtext("name") or "Unknown").strip()
+        yield from walk(loc, loc_name)
+
+
+def parse_fertilizer(hoe_dirt: etree._Element, db: CropDatabase) -> Optional[str]:
+    fid = clean_id(hoe_dirt.findtext("fertilizer"))
+    if not fid or fid == "0":
+        return None
+    return db.fertilizers.get(fid, f"Unknown Fertilizer ({fid})")
+
+
+def parse_crop_record(
+    hoe_dirt: etree._Element,
+    location_name: str,
+    is_pot: bool,
+    db: CropDatabase,
+) -> Optional[CropRecord]:
+    crop_elem = hoe_dirt.find("crop")
+    if crop_elem is None:
+        return None
+
+    state = parse_int(hoe_dirt, "state", 0)
+    watered = state in (1, 2)
+    fert_name = parse_fertilizer(hoe_dirt, db)
+
+    dead = parse_bool(crop_elem, "dead")
+    is_forage = parse_bool(crop_elem, "forageCrop")
+    regrow_days = parse_int(crop_elem, "regrowAfterHarvest", -1)
+
+    if is_forage:
+        wf = clean_id(crop_elem.findtext("whichForageCrop"))
+        crop_name = db.forage_crops.get(wf, f"Wild Forage ({wf or '?'})")
+        return CropRecord(
+            location=location_name,
+            is_pot=is_pot,
+            is_forage=True,
+            crop_name=crop_name,
+            valid_seasons=SEASONS,
+            days_left=0,
+            total_days=1,
+            regrow_days=-1,
+            dead=dead,
+            watered=watered,
+            fertilizer_name=fert_name,
+        )
+
+    raw_harvest = clean_id(crop_elem.findtext("indexOfHarvest"))
+    raw_seed = clean_id(crop_elem.findtext("netSeedIndex") or crop_elem.findtext("seedIndex"))
+
+    if regrow_days <= 0:
+        regrow_days = db.regrow_days.get(raw_harvest, -1)
+
+    if raw_harvest in db.crops:
+        crop_name, valid_seasons = db.crops[raw_harvest]
+    elif raw_harvest and raw_harvest != "0":
+        crop_name, valid_seasons = (f"Unknown Crop ({raw_harvest})", ())
+    elif raw_seed:
+        crop_name, valid_seasons = (f"Unknown Seed ({raw_seed})", ())
+    else:
+        crop_name, valid_seasons = ("Unknown Crop", ())
+
+    if dead:
+        days_left: Optional[int] = None
+        total_days = 0
+    else:
+        phase_days = [
+            int(el.text.strip())
+            for el in crop_elem.findall("./phaseDays/int")
+            if el.text and el.text.strip().lstrip("-").isdigit()
+        ]
+        current_phase = parse_int(crop_elem, "currentPhase", 0)
+        day_of_phase = parse_int(crop_elem, "dayOfCurrentPhase", 0)
+        # Stardew XML stores "fullGrown" (without "y")
+        full_grown = parse_bool(crop_elem, "fullGrown")
+
+        if not phase_days:
+            days_left = 0
+            total_days = 0
+        else:
+            last_idx = len(phase_days) - 1 if phase_days[-1] >= 99999 else len(phase_days)
+            base_total = sum(d for d in phase_days[:last_idx] if 0 < d < 99999)
+            if full_grown:
+                days_left = max(0, day_of_phase)
+                total_days = regrow_days if regrow_days > 0 else max(day_of_phase, 1)
+            elif current_phase >= last_idx:
+                days_left = 0
+                total_days = base_total
+            else:
+                days_in_cur = max(0, phase_days[current_phase] - day_of_phase)
+                later = sum(
+                    d for d in phase_days[current_phase + 1 : last_idx] if 0 < d < 99999
+                )
+                days_left = days_in_cur + later
+                total_days = base_total
+
+    return CropRecord(
+        location=location_name,
+        is_pot=is_pot,
+        is_forage=False,
+        crop_name=crop_name,
+        valid_seasons=valid_seasons,
+        days_left=days_left,
+        total_days=total_days,
+        regrow_days=regrow_days,
+        dead=dead,
+        watered=watered,
+        fertilizer_name=fert_name,
+    )
+
+
+def parse_save(save_path: Path) -> SaveReport:
+    t0 = time.perf_counter()
+    db = load_crop_db()
+    tree = etree.parse(str(save_path), XML_PARSER)
+    root = tree.getroot()
+
+    farm_name = root.findtext("./player/farmName") or "Unknown Farm"
+    player_name = root.findtext("./player/name") or "Farmer"
+    season = (root.findtext("currentSeason") or "spring").strip().lower()
+    day = parse_int(root, "dayOfMonth", 1)
+    year = parse_int(root, "year", 1)
+    version = root.findtext("gameVersion") or "unknown"
+    mtime_str = datetime.fromtimestamp(save_path.stat().st_mtime).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+    records: List[CropRecord] = []
+    empty_fertilized_tiles: Dict[str, Counter[str]] = defaultdict(Counter)
+
+    for loc_name, loc_elem in iter_locations(root):
+        for hd in loc_elem.xpath(
+            "./terrainFeatures/item/value/TerrainFeature[@xsi:type='HoeDirt']",
+            namespaces=NS,
+        ):
+            rec = parse_crop_record(hd, loc_name, is_pot=False, db=db)
+            if rec is not None:
+                records.append(rec)
+            else:
+                fert = parse_fertilizer(hd, db)
+                if fert:
+                    empty_fertilized_tiles[loc_name][fert] += 1
+
+        for pot in loc_elem.xpath(
+            "./objects/item/value/Object[@xsi:type='IndoorPot']",
+            namespaces=NS,
+        ):
+            hd = pot.find("./hoeDirt")
+            if hd is None:
+                continue
+            if hd.find("crop") is None and hd.find("fertilizer") is None:
+                nested = hd.find("./HoeDirt")
+                if nested is not None:
+                    hd = nested
+            rec = parse_crop_record(hd, loc_name, is_pot=True, db=db)
+            if rec is not None:
+                records.append(rec)
+            else:
+                fert = parse_fertilizer(hd, db)
+                if fert:
+                    empty_fertilized_tiles[f"{loc_name} (Garden Pots)"][fert] += 1
+
+    parse_ms = (time.perf_counter() - t0) * 1000.0
+    return SaveReport(
+        save_path=save_path,
+        farm_name=farm_name,
+        player_name=player_name,
+        season=season,
+        day=day,
+        year=year,
+        version=version,
+        mtime_str=mtime_str,
+        parse_ms=parse_ms,
+        records=records,
+        empty_fertilized_tiles=empty_fertilized_tiles,
+    )
+
+
+def parse_with_retry(
+    save_path: Path, retries: int = 5, delay: float = 0.3
+) -> SaveReport:
+    last_err: Optional[Exception] = None
+    for _ in range(retries):
+        try:
+            return parse_save(save_path)
+        except (OSError, etree.XMLSyntaxError) as exc:
+            last_err = exc
+            time.sleep(delay)
+    raise last_err if last_err else RuntimeError("Failed to parse save file.")
+
+
+def group_crops(
+    records: List[CropRecord],
+    season: str,
+    day: int,
+    year: int,
+    include_location: bool = False,
+) -> List[CropGroup]:
+    buckets: Dict[Tuple[str, str, Optional[int], bool, int], List[CropRecord]] = defaultdict(list)
+    for r in records:
+        loc_key = r.location_label if include_location else "Farm"
+        buckets[(loc_key, r.crop_name, r.days_left, r.dead, r.regrow_days)].append(r)
+
+    def sort_key(
+        item: Tuple[Tuple[str, str, Optional[int], bool, int], List[CropRecord]]
+    ) -> Tuple[int, int, str, str]:
+        (loc_key, cname, dleft, is_dead, _), _ = item
+        if is_dead:
+            return (2, 9999, loc_key, cname)
+        return (0 if dleft == 0 else 1, dleft or 0, loc_key, cname)
+
+    groups: List[CropGroup] = []
+    for (loc_key, cname, dleft, is_dead, regrow), grp in sorted(buckets.items(), key=sort_key):
+        sample = grp[0]
+        f_counter = Counter(r.fertilizer_name for r in grp if r.fertilizer_name)
+        dry_cnt = sum(
+            1 for r in grp if not r.dead and not r.watered and (r.days_left or 0) > 0
+        )
+        if is_dead:
+            date_str = "-"
+        elif dleft == 0:
+            date_str = f"{season.title()} {day}"
+        else:
+            hs, hd_num, hy = add_game_days(season, day, year, dleft or 0)
+            date_str = f"{hs.title()} {hd_num}" + (f" Y{hy}" if hy != year else "")
+
+        groups.append(
+            CropGroup(
+                location_label=sample.location_label if include_location else loc_key,
+                crop_name=cname,
+                qty=len(grp),
+                days_left=dleft,
+                total_days=sample.total_days,
+                regrow_days=regrow,
+                dead=is_dead,
+                dry_count=dry_cnt,
+                fert_count=sum(f_counter.values()),
+                fert_breakdown=tuple(f_counter.most_common()),
+                harvest_date=date_str,
+                wither_risk=will_wither_before_harvest(sample, season, day),
+            )
+        )
+    return groups
+
+
+if __name__ == "__main__":
+    saves = find_save_files()
+    if not saves:
+        print("No Stardew Valley saves found.")
+    else:
+        rep = parse_with_retry(saves[0])
+        print(
+            f"{rep.farm_label} | {rep.season.title()} {rep.day}, Year {rep.year} | "
+            f"Living: {len(rep.living_crops)} | Ready: {rep.ready_count} | "
+            f"Dead: {rep.dead_count} | Parsed in {rep.parse_ms:.0f} ms"
+        )

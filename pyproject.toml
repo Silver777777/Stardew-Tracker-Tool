@@ -1,0 +1,14 @@
+[project]
+name = "stardew-tracker"
+version = "0.2.0"
+description = "Stardew Valley 1.6 Crop & Fertilizer Tracker with Textual TUI"
+requires-python = ">=3.11"
+dependencies = [
+    "lxml>=5.0",
+    "rich>=13.0",
+    "textual>=8.0",
+    "watchdog>=6.0",
+]
+
+[tool.uv]
+package = false
