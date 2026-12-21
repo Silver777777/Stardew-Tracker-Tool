@@ -8,21 +8,26 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import QObject, QRect, QRectF, Qt, Signal, Slot, QPoint
+from PySide6.QtCore import QObject, QPoint, QRect, QRectF, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import (
+    QAction,
     QBrush,
     QCloseEvent,
     QColor,
+    QCursor,
+    QIcon,
     QKeySequence,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QShortcut,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -30,6 +35,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -37,6 +44,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
+    QSystemTrayIcon,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -44,11 +52,14 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
-    QDialog,
-    QMenu,
-    QPlainTextEdit,
 )
 
+from history import (
+    HistoryStore,
+    SnapshotSummary,
+    compute_snapshot_diff,
+    format_diff_summary,
+)
 from parser import (
     CropGroup,
     SaveReport,
@@ -58,12 +69,6 @@ from parser import (
     parse_with_retry,
 )
 from watcher import SaveWatcher
-from history import (
-    HistoryStore,
-    SnapshotSummary,
-    compute_snapshot_diff,
-    format_diff_summary,
-)
 
 ROLE_PROGRESS = Qt.ItemDataRole.UserRole + 1
 ROLE_TILES = Qt.ItemDataRole.UserRole + 2
@@ -203,6 +208,52 @@ def _days_item_and_sort(group: CropGroup) -> Tuple[str, QColor, bool, Tuple[int,
     return (f"{d} {suffix}", COLOR_CYAN, False, (1, d, group.crop_name.lower()))
 
 
+def _create_app_icon() -> QIcon:
+    """Build a crisp sprout badge icon in code so no external .ico is needed."""
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    bg_path = QPainterPath()
+    bg_path.addRoundedRect(QRectF(3.0, 3.0, 58.0, 58.0), 14.0, 14.0)
+    painter.fillPath(bg_path, QColor("#141923"))
+    painter.setPen(QPen(QColor("#e5b95c"), 3.5))
+    painter.drawPath(bg_path)
+
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#2b364a"))
+    painter.drawRoundedRect(QRectF(14.0, 44.0, 36.0, 8.0), 4.0, 4.0)
+
+    painter.setPen(
+        QPen(
+            QColor("#3ddc84"),
+            5.0,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+        )
+    )
+    painter.drawLine(32, 46, 32, 26)
+
+    left_leaf = QPainterPath()
+    left_leaf.moveTo(31.0, 31.0)
+    left_leaf.cubicTo(19.0, 31.0, 14.0, 21.0, 20.0, 16.0)
+    left_leaf.cubicTo(28.0, 14.0, 32.0, 22.0, 31.0, 31.0)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#3ddc84"))
+    painter.drawPath(left_leaf)
+
+    right_leaf = QPainterPath()
+    right_leaf.moveTo(33.0, 29.0)
+    right_leaf.cubicTo(45.0, 29.0, 50.0, 19.0, 44.0, 14.0)
+    right_leaf.cubicTo(36.0, 12.0, 32.0, 20.0, 33.0, 29.0)
+    painter.setBrush(QColor("#56d4dd"))
+    painter.drawPath(right_leaf)
+
+    painter.end()
+    return QIcon(pixmap)
+
+
 class _SortableItem(QTableWidgetItem):
     def __init__(
         self,
@@ -312,7 +363,6 @@ class _CropTreeWidget(QTreeWidget):
                 path.lineTo(cx - 2.0, cy + 4.0)
             painter.drawPath(path)
         elif index.parent().isValid():
-            # Subtle tree connector for sub-batches
             painter.setPen(QPen(QColor("#334155"), 1.0))
             line_x = rect.left() + self.indentation() * 0.5
             painter.drawLine(int(line_x), rect.top(), int(line_x), rect.bottom())
@@ -424,7 +474,7 @@ class _KpiCard(QFrame):
 
 
 class _ReportSignals(QObject):
-    loaded = Signal(int, int, object, bool)  # gen, seq, SaveReport, auto_reloaded
+    loaded = Signal(int, int, object, bool, object)  # gen, seq, report, auto_reloaded, old_report
     failed = Signal(int, int, str, str, bool)  # gen, seq, title, err_msg, auto_reloaded
 
 
@@ -455,6 +505,7 @@ class _ChevronComboBox(QComboBox):
         path.lineTo(cx + 4.0, cy - 2.0)
         painter.drawPath(path)
         painter.end()
+
 
 class _TilesDialog(QDialog):
     def __init__(
@@ -511,9 +562,12 @@ class _TilesDialog(QDialog):
                 f"Copied {len(self._tiles)} coordinates to clipboard", 3000
             )
 
+
 class StardewTrackerMainWindow(QMainWindow):
     def __init__(self, initial_save: Optional[Path] = None) -> None:
         super().__init__()
+        self._app_icon = _create_app_icon()
+        self.setWindowIcon(self._app_icon)
         self.setWindowTitle("Stardew Crop Tracker")
         self.resize(1220, 750)
         self.setMinimumSize(920, 560)
@@ -527,10 +581,17 @@ class StardewTrackerMainWindow(QMainWindow):
         self._parse_seq = 0
         self._latest_applied_seq = 0
         self._closing = False
+        self._force_quit = False
+        self._cleaned_up = False
+        self._tray_hint_shown = False
+        self._checked_old_mtimes: Dict[str, int] = {}
 
         self._save_path: Optional[Path] = None
         self._watcher: Optional[SaveWatcher] = None
         self._progress_delegate = _ProgressBarDelegate(self)
+        self._tray_icon: Optional[QSystemTrayIcon] = None
+        self._tray_status_action: Optional[QAction] = None
+        self._tray_menu: Optional[QMenu] = None
 
         self._farm_groups: List[CropGroup] = []
         self._other_groups: List[CropGroup] = []
@@ -547,8 +608,15 @@ class StardewTrackerMainWindow(QMainWindow):
         self._current_save_key: Optional[str] = None
         self._history_snapshots: List[SnapshotSummary] = []
         self._history_prev_map: Dict[int, Optional[SnapshotSummary]] = {}
+
         self._build_ui()
         self._setup_shortcuts()
+        self._setup_tray()
+
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._cleanup)
+
         self._init_saves(initial_save)
         self.tabs.setFocus()
 
@@ -576,7 +644,7 @@ class StardewTrackerMainWindow(QMainWindow):
         status = QStatusBar()
         self.setStatusBar(status)
         self._shortcuts_hint = QLabel(
-            "Ctrl+1/2/3/4 Tabs  •  F5 / Ctrl+R Refresh  •  Ctrl+O Browse  •  Ctrl+Q Quit"
+            "Ctrl+1/2/3/4 Tabs  •  F5 / Ctrl+R Refresh  •  Ctrl+O Browse  •  X Hide to Tray  •  Ctrl+Q Quit"
         )
         self._shortcuts_hint.setStyleSheet("color: #6b7280; padding-right: 6px;")
         status.addPermanentWidget(self._shortcuts_hint)
@@ -1175,7 +1243,7 @@ class StardewTrackerMainWindow(QMainWindow):
             self.history_diff_lbl.setText(
                 "<span style='color:#8b95a5'>No recorded days match the selected Year / Season filter.</span>"
             )
-            
+
     def _on_history_selection_changed(self) -> None:
         selected = self.history_table.selectedItems()
         if not selected:
@@ -1362,11 +1430,164 @@ class StardewTrackerMainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.tabs.setCurrentIndex(0))
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.tabs.setCurrentIndex(1))
         QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.tabs.setCurrentIndex(2))
+        QShortcut(QKeySequence("Ctrl+4"), self, activated=lambda: self.tabs.setCurrentIndex(3))
         QShortcut(QKeySequence("F5"), self, activated=self._on_refresh_clicked)
         QShortcut(QKeySequence("Ctrl+R"), self, activated=self._on_refresh_clicked)
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self._on_browse_clicked)
-        QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.close)
-        QShortcut(QKeySequence("Ctrl+4"), self, activated=lambda: self.tabs.setCurrentIndex(3))
+        QShortcut(QKeySequence("Ctrl+Q"), self, activated=self._quit_app)
+
+    # ===== System Tray =====
+
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+
+        tray = QSystemTrayIcon(self._app_icon, self)
+        tray.setToolTip("Stardew Crop Tracker")
+
+        menu = QMenu(self)
+
+        open_action = QAction("Open Tracker", self)
+        open_font = open_action.font()
+        open_font.setBold(True)
+        open_action.setFont(open_font)
+        open_action.triggered.connect(self._restore_window)
+        menu.addAction(open_action)
+
+        history_action = QAction("Open History Tab", self)
+        history_action.triggered.connect(self._open_history_from_tray)
+        menu.addAction(history_action)
+
+        refresh_action = QAction("Refresh Now", self)
+        refresh_action.triggered.connect(self._on_refresh_clicked)
+        menu.addAction(refresh_action)
+
+        menu.addSeparator()
+
+        self._tray_status_action = QAction("No save loaded", self)
+        self._tray_status_action.setEnabled(False)
+        menu.addAction(self._tray_status_action)
+
+        menu.addSeparator()
+
+        quit_action = QAction("Quit", self)
+        quit_action.triggered.connect(self._quit_app)
+        menu.addAction(quit_action)
+
+        if sys.platform == "win32":
+            menu.setWindowFlags(menu.windowFlags() | Qt.WindowType.FramelessWindowHint)
+            menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._tray_menu = menu
+        if sys.platform != "win32":
+            tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray_icon = tray
+
+        app = QApplication.instance()
+        if app is not None:
+            app.setQuitOnLastWindowClosed(False)
+
+    def _update_tray_info(self, report: SaveReport) -> None:
+        if self._tray_icon is None:
+            return
+        season_title = report.season.title()
+        date_str = f"{season_title} {report.day}, Year {report.year}"
+        watching_str = "Live Watching" if self._watcher is not None else "Watch Paused"
+        tip = (
+            f"Stardew Crop Tracker — {report.farm_label}\n"
+            f"{date_str} • {report.ready_count} ready • {report.dry_count} dry ({watching_str})"
+        )
+        self._tray_icon.setToolTip(tip[:127])
+        if self._tray_status_action is not None:
+            self._tray_status_action.setText(f"{report.farm_label} — {date_str}")
+
+    @Slot(QSystemTrayIcon.ActivationReason)
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._restore_window()
+        elif reason == QSystemTrayIcon.ActivationReason.Context and sys.platform == "win32":
+            pos = QCursor.pos()
+            QTimer.singleShot(0, lambda p=pos: self._show_tray_menu(p))
+
+    def _show_tray_menu(self, cursor_pos: QPoint) -> None:
+        if self._cleaned_up or self._tray_menu is None:
+            return
+        menu = self._tray_menu
+        if menu.isVisible():
+            menu.close()
+            return
+
+        menu.ensurePolished()
+        menu_size = menu.sizeHint()
+
+        screen = QApplication.screenAt(cursor_pos) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            geom = screen.geometry()
+            x = cursor_pos.x()
+            x = max(avail.left() + 6, min(x, avail.right() - menu_size.width() - 6))
+            if avail.bottom() < geom.bottom():
+                # Anchor cleanly above bottom taskbar so closing ^ overflow leaves no floating gap
+                y = avail.bottom() - menu_size.height() - 6
+            else:
+                y = max(
+                    avail.top() + 6,
+                    min(
+                        cursor_pos.y() - menu_size.height(),
+                        avail.bottom() - menu_size.height() - 6,
+                    ),
+                )
+            target_pos = QPoint(x, y)
+        else:
+            target_pos = cursor_pos
+
+        hwnd = None
+        user32 = None
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow.restype = wintypes.BOOL
+            user32.PostMessageW.argtypes = [
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            ]
+            user32.PostMessageW.restype = wintypes.BOOL
+            hwnd = int(self.winId())
+            user32.SetForegroundWindow(hwnd)
+
+        menu.exec(target_pos)
+
+        if user32 is not None and hwnd is not None and not self._cleaned_up:
+            user32.PostMessageW(hwnd, 0x0000, 0, 0)
+
+    @Slot()
+    def _restore_window(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    @Slot()
+    def _open_history_from_tray(self) -> None:
+        self._restore_window()
+        self.tabs.setCurrentIndex(3)
+
+    @Slot()
+    def _quit_app(self) -> None:
+        self._force_quit = True
+        self.close()
+        self._cleanup()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     # ===== Save Selection & Watcher Management =====
 
@@ -1476,11 +1697,25 @@ class StardewTrackerMainWindow(QMainWindow):
                 pass
             return
 
+        old_report: Optional[SaveReport] = None
+        if not report.is_old_backup:
+            old_path = target.with_name(f"{target.name}_old")
+            try:
+                if old_path.is_file():
+                    old_key = str(old_path.resolve())
+                    old_mtime = old_path.stat().st_mtime_ns
+                    with self._state_lock:
+                        already_checked = self._checked_old_mtimes.get(old_key) == old_mtime
+                    if not already_checked:
+                        old_report = parse_with_retry(old_path, retries=2, delay=0.15)
+            except Exception:
+                old_report = None
+
         with self._state_lock:
             if self._closing or gen != self._generation:
                 return
         try:
-            self._signals.loaded.emit(gen, seq, report, auto_reloaded)
+            self._signals.loaded.emit(gen, seq, report, auto_reloaded, old_report)
         except RuntimeError:
             pass
 
@@ -1538,19 +1773,20 @@ class StardewTrackerMainWindow(QMainWindow):
         self._set_live_badge("REFRESHING", "loading")
         self._trigger_async_parse(auto_reloaded=False)
 
-    @Slot(int, int, object, bool)
+    @Slot(int, int, object, bool, object)
     def _on_report_loaded(
         self,
         gen: int,
         seq: int,
         report: SaveReport,
         auto_reloaded: bool,
+        old_report: Optional[SaveReport] = None,
     ) -> None:
         with self._state_lock:
             if self._closing or gen != self._generation or seq < self._latest_applied_seq:
                 return
             self._latest_applied_seq = seq
-        self._apply_report(report, auto_reloaded=auto_reloaded)
+        self._apply_report(report, auto_reloaded=auto_reloaded, old_report=old_report)
 
     @Slot(int, int, str, str, bool)
     def _on_report_failed(
@@ -1719,7 +1955,12 @@ class StardewTrackerMainWindow(QMainWindow):
 
     # ===== Data Rendering =====
 
-    def _apply_report(self, report: SaveReport, auto_reloaded: bool = False) -> None:
+    def _apply_report(
+        self,
+        report: SaveReport,
+        auto_reloaded: bool = False,
+        old_report: Optional[SaveReport] = None,
+    ) -> None:
         season_title = report.season.title()
         self.setWindowTitle(f"Stardew Crop Tracker — {report.farm_label}")
         self.farm_title_lbl.setText(
@@ -1834,24 +2075,55 @@ class StardewTrackerMainWindow(QMainWindow):
         self._render_schedule_table()
         self._render_farm_table()
         self._render_other_table()
-        self._current_save_key = self._history.save_key_for_path(report.save_path)
-        try:
-            if not report.is_old_backup:
-                self._history.record_report(report)
-        except Exception as exc:
-            self.statusBar().showMessage(f"History save failed: {exc}", 5000)
-        self._render_history_tab(report.farm_label, is_old_backup=report.is_old_backup)
 
+        self._current_save_key = self._history.save_key_for_path(report.save_path)
+        backfilled_label: Optional[str] = None
+        if not report.is_old_backup:
+            if old_report is not None:
+                try:
+                    if (old_report.year, old_report.season, old_report.day) != (
+                        report.year,
+                        report.season,
+                        report.day,
+                    ):
+                        inserted_id = self._history.record_report(
+                            old_report,
+                            allow_old_backup=True,
+                            only_if_missing=True,
+                        )
+                        if inserted_id is not None:
+                            backfilled_label = (
+                                f"{old_report.season.title()} {old_report.day}, Year {old_report.year}"
+                            )
+                    old_key = str(old_report.save_path.resolve())
+                    old_mtime = old_report.save_path.stat().st_mtime_ns
+                    with self._state_lock:
+                        self._checked_old_mtimes[old_key] = old_mtime
+                except Exception as exc:
+                    self.statusBar().showMessage(f"Old backup backfill failed: {exc}", 5000)
+
+            try:
+                self._history.record_report(report)
+            except Exception as exc:
+                self.statusBar().showMessage(f"History save failed: {exc}", 5000)
+
+        self._render_history_tab(report.farm_label, is_old_backup=report.is_old_backup)
+        self._update_tray_info(report)
+
+        backfill_note = (
+            f" • backfilled {backfilled_label} from '_old'" if backfilled_label else ""
+        )
         if auto_reloaded:
             self.statusBar().showMessage(
                 f"Save updated! {season_title} {report.day}, Year {report.year} — "
-                f"{ready_cnt} ready now ({report.parse_ms:.0f} ms)",
+                f"{ready_cnt} ready now ({report.parse_ms:.0f} ms){backfill_note}",
                 5000,
             )
         else:
             self.statusBar().showMessage(
-                f"Loaded {season_title} {report.day}, Year {report.year} ({report.parse_ms:.0f} ms)",
-                3000,
+                f"Loaded {season_title} {report.day}, Year {report.year} "
+                f"({report.parse_ms:.0f} ms){backfill_note}",
+                4000 if backfilled_label else 3000,
             )
 
     def _apply_saved_sort(self, key: str, table: QTableWidget) -> None:
@@ -1954,7 +2226,12 @@ class StardewTrackerMainWindow(QMainWindow):
             bold=bool(g.dry_count),
             align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
         )
-        item.set_cell(7, area_text, sort_key=g.tiles[0] if g.tiles else (9999, 9999), color=COLOR_CYAN,)
+        item.set_cell(
+            7,
+            area_text,
+            sort_key=g.tiles[0] if g.tiles else (9999, 9999),
+            color=COLOR_CYAN,
+        )
         item.set_cell(
             8,
             notes_text,
@@ -1991,7 +2268,6 @@ class StardewTrackerMainWindow(QMainWindow):
         for crop_name in sorted(by_crop.keys(), key=crop_order):
             batches = sorted(by_crop[crop_name], key=lambda g: _days_item_and_sort(g)[3])
 
-            # Single matching batch: show one flat row with no unnecessary expand arrow
             if len(batches) == 1:
                 g = batches[0]
                 row = _SortableTreeItem()
@@ -2007,7 +2283,6 @@ class StardewTrackerMainWindow(QMainWindow):
                 tree.addTopLevelItem(row)
                 continue
 
-            # Multiple batches: parent summary row + child batch rows
             living_batches = [g for g in batches if not g.dead]
             dead_qty = sum(g.qty for g in batches if g.dead)
             living_qty = sum(g.qty for g in living_batches)
@@ -2073,7 +2348,6 @@ class StardewTrackerMainWindow(QMainWindow):
             parent.set_cell(3, days_text, sort_key=days_sort, color=days_color, bold=days_bold)
             parent.set_cell(4, harvest_date, sort_key=days_sort, color=COLOR_WHITE)
 
-
             parent.set_cell(
                 5,
                 str(total_fert),
@@ -2113,7 +2387,7 @@ class StardewTrackerMainWindow(QMainWindow):
                 note_parts.append("no fertilizer")
             notes_text = ", ".join(note_parts)
             notes_color = COLOR_RED if any_wither else (COLOR_MAGENTA if fert_counter else COLOR_DIM)
-            parent.set_cell(8, notes_text, sort_key=notes_text.lower(), color=notes_color, bold=any_wither,)
+            parent.set_cell(8, notes_text, sort_key=notes_text.lower(), color=notes_color, bold=any_wither)
 
             for g in batches:
                 if g.dead:
@@ -2249,12 +2523,36 @@ class StardewTrackerMainWindow(QMainWindow):
 
     # ===== Cleanup =====
 
-    def closeEvent(self, event: QCloseEvent) -> None:
+    def _cleanup(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
         with self._state_lock:
             self._closing = True
             self._signals.blockSignals(True)
         self._stop_watcher()
+        if self._tray_menu is not None:
+            self._tray_menu.close()
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
         self._history.close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._tray_icon is not None and not self._force_quit:
+            event.ignore()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self._tray_icon.showMessage(
+                    "Stardew Crop Tracker",
+                    "Still watching your save in the background to record daily history. "
+                    "Right-click the tray icon and choose Quit to exit.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    4000,
+                )
+            return
+
+        self._cleanup()
         event.accept()
 
 

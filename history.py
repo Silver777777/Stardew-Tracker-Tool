@@ -217,9 +217,20 @@ class HistoryStore:
     def close(self) -> None:
         self._conn.close()
 
-    def record_report(self, report: SaveReport) -> Optional[int]:
-        """Insert or update a daily snapshot. Skips '_old' backup saves."""
-        if report.is_old_backup:
+    def record_report(
+        self,
+        report: SaveReport,
+        *,
+        allow_old_backup: bool = False,
+        only_if_missing: bool = False,
+    ) -> Optional[int]:
+        """Insert or update a daily snapshot.
+
+        By default, '_old' backup saves are skipped. Pass allow_old_backup=True
+        together with only_if_missing=True to safely backfill a missing prior day
+        without overwriting an existing snapshot.
+        """
+        if report.is_old_backup and not allow_old_backup:
             return None
 
         save_key = self.save_key_for_path(report.save_path)
@@ -253,6 +264,26 @@ class HistoryStore:
         fert_totals = report.fertilizer_totals
 
         with self._conn:
+            if only_if_missing:
+                existing_farm = self._conn.execute(
+                    "SELECT id FROM farms WHERE save_key = ?", (save_key,)
+                ).fetchone()
+                if existing_farm is not None:
+                    existing_snap = self._conn.execute(
+                        """
+                        SELECT 1 FROM snapshots
+                        WHERE farm_id = ? AND year = ? AND season = ? AND day = ?
+                        """,
+                        (
+                            int(existing_farm["id"]),
+                            report.year,
+                            report.season,
+                            report.day,
+                        ),
+                    ).fetchone()
+                    if existing_snap is not None:
+                        return None
+
             self._conn.execute(
                 """
                 INSERT INTO farms (save_key, farm_label, player_name, version)
