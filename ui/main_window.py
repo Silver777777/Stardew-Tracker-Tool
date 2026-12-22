@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import re
 import sys
 import threading
 from collections import Counter, defaultdict
@@ -22,6 +23,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QShortcut,
+    QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -40,6 +42,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSplitter,
     QStatusBar,
     QStyle,
     QStyledItemDelegate,
@@ -52,12 +55,18 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
+    QMessageBox,
 )
 
 from history import (
+    CropSnapshotRow,
     HistoryStore,
+    PeriodStats,
     SnapshotSummary,
+    compute_period_stats,
     compute_snapshot_diff,
+    export_crop_rows_csv,
+    export_snapshots_csv,
     format_diff_summary,
 )
 from parser import (
@@ -139,6 +148,9 @@ def _format_tile_area(tiles: Tuple[Tuple[int, int], ...]) -> str:
     min_y, max_y = min(ys), max(ys)
     if min_x == max_x and min_y == max_y:
         return f"({min_x}, {min_y})"
+    box_area = (max_x - min_x + 1) * (max_y - min_y + 1)
+    if box_area > max(25, len(tiles) * 4):
+        return f"X:{min_x}–{max_x}, Y:{min_y}–{max_y} (scattered)"
     return f"X:{min_x}–{max_x}, Y:{min_y}–{max_y}"
 
 
@@ -207,6 +219,80 @@ def _days_item_and_sort(group: CropGroup) -> Tuple[str, QColor, bool, Tuple[int,
     suffix = "day" if d == 1 else "days"
     return (f"{d} {suffix}", COLOR_CYAN, False, (1, d, group.crop_name.lower()))
 
+def _safe_filename_slug(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", text).strip("._") or "stardew"
+
+
+def _matches_history_crop_filter(
+    cr: CropSnapshotRow,
+    loc_filter: str,
+    query: str,
+) -> bool:
+    if loc_filter != "All Locations" and cr.location_label != loc_filter:
+        return False
+    if not query:
+        return True
+    haystack = " ".join(
+        [
+            cr.location_label,
+            cr.crop_name,
+            cr.harvest_date,
+            cr.fert_summary or "no fertilizer",
+            "dead" if cr.dead else "",
+            "ready" if (not cr.dead and cr.days_left == 0) else "",
+            "wither risk" if cr.wither_risk else "",
+        ]
+    ).lower()
+    return query in haystack
+
+
+def _format_history_period_html(
+    stats: PeriodStats,
+    is_all_time: bool,
+    total_count: int,
+) -> str:
+    if stats.days_count == 0:
+        msg = (
+            "No snapshots recorded yet."
+            if total_count == 0
+            else "No recorded days match the selected Year / Season filter."
+        )
+        return f"<span style='color:#8b95a5'>{msg}</span>"
+
+    days_word = "day" if stats.days_count == 1 else "days"
+    count_part = (
+        f"<b>{stats.days_count} {days_word}</b>"
+        if is_all_time
+        else f"<b>{stats.days_count} of {total_count} {days_word}</b>"
+    )
+    span_part = (
+        html.escape(stats.first_date)
+        if stats.days_count == 1
+        else f"{html.escape(stats.first_date)} → {html.escape(stats.last_date)}"
+    )
+    fert_part = (
+        f"<span style='color:#c084fc'><b>{stats.avg_fert_pct:.1f}%</b></span>"
+        if stats.avg_fert_pct is not None
+        else "<span style='color:#8b95a5'>—</span>"
+    )
+    dry_color = "#facc15" if stats.dry_days > 0 else "#3ddc84"
+
+    if stats.net_living_delta is None or stats.net_ready_delta is None:
+        delta_part = "<span style='color:#8b95a5'>— (need 2+ days)</span>"
+    else:
+        def _fmt_d(val: int) -> str:
+            color = "#3ddc84" if val > 0 else ("#facc15" if val < 0 else "#9ca3af")
+            return f"<span style='color:{color}'><b>{val:+d}</b></span>"
+
+        delta_part = f"{_fmt_d(stats.net_living_delta)} living / {_fmt_d(stats.net_ready_delta)} ready"
+
+    return (
+        f"{count_part} <span style='color:#7c8799'>({span_part})</span>  •  "
+        f"Peak living: <b>{stats.peak_living}</b>  •  "
+        f"Avg fert: {fert_part}  •  "
+        f"Dry days: <span style='color:{dry_color}'><b>{stats.dry_days}</b></span>  •  "
+        f"Net Δ: {delta_part}"
+    )
 
 def _create_app_icon() -> QIcon:
     """Build a crisp sprout badge icon in code so no external .ico is needed."""
@@ -431,6 +517,40 @@ class _ProgressBarDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class _NoChainTableWidget(QTableWidget):
+    """QTableWidget that stops wheel scrolling from chaining to a parent QScrollArea
+    when the table itself has scrollable content on that axis."""
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        vbar = self.verticalScrollBar()
+        hbar = self.horizontalScrollBar()
+        can_vscroll = vbar.maximum() > vbar.minimum()
+        can_hscroll = hbar.maximum() > hbar.minimum()
+
+        angle = event.angleDelta()
+        pixel = event.pixelDelta()
+        has_v = angle.y() != 0 or pixel.y() != 0
+        has_h = angle.x() != 0 or pixel.x() != 0
+        if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+            wants_v = False
+            wants_h = has_v or has_h
+        else:
+            wants_v = has_v
+            wants_h = has_h
+
+        # If QScrollBar already handled & ignored the event at its boundary,
+        # don't forward it back into the scrollbar—just stop propagation.
+        if (vbar.underMouse() and can_vscroll and wants_v) or (
+            hbar.underMouse() and can_hscroll and wants_h
+        ):
+            event.accept()
+            return
+
+        super().wheelEvent(event)
+        if (can_vscroll and wants_v) or (can_hscroll and wants_h):
+            event.accept()
+
+
 class _KpiCard(QFrame):
     def __init__(self, title: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -569,8 +689,8 @@ class StardewTrackerMainWindow(QMainWindow):
         self._app_icon = _create_app_icon()
         self.setWindowIcon(self._app_icon)
         self.setWindowTitle("Stardew Crop Tracker")
-        self.resize(1220, 750)
-        self.setMinimumSize(920, 560)
+        self.resize(1220, 820)
+        self.setMinimumSize(920, 600)
 
         self._signals = _ReportSignals(self)
         self._signals.loaded.connect(self._on_report_loaded)
@@ -594,20 +714,27 @@ class StardewTrackerMainWindow(QMainWindow):
         self._tray_menu: Optional[QMenu] = None
 
         self._farm_groups: List[CropGroup] = []
-        self._other_groups: List[CropGroup] = []
         self._expanded_crops: Set[str] = set()
         self._sort_state: Dict[str, Tuple[int, Qt.SortOrder]] = {
             "schedule": (-1, Qt.SortOrder.AscendingOrder),
             "farm": (-1, Qt.SortOrder.AscendingOrder),
-            "other": (-1, Qt.SortOrder.AscendingOrder),
             "history": (-1, Qt.SortOrder.AscendingOrder),
             "history_crops": (-1, Qt.SortOrder.AscendingOrder),
         }
 
         self._history = HistoryStore()
         self._current_save_key: Optional[str] = None
+        self._current_farm_label: str = ""
+        self._current_is_old_backup: bool = False
+        self._latest_report_date: Optional[Tuple[int, str, int]] = None
         self._history_snapshots: List[SnapshotSummary] = []
+        self._history_filtered_snapshots: List[SnapshotSummary] = []
         self._history_prev_map: Dict[int, Optional[SnapshotSummary]] = {}
+        self._history_selected_snap: Optional[SnapshotSummary] = None
+        self._history_selected_crop_rows: List[CropSnapshotRow] = []
+        self._history_filtered_crop_rows: List[CropSnapshotRow] = []
+        docs_dir = Path.home() / "Documents"
+        self._last_export_dir: Path = docs_dir if docs_dir.is_dir() else Path.home()
 
         self._build_ui()
         self._setup_shortcuts()
@@ -636,15 +763,14 @@ class StardewTrackerMainWindow(QMainWindow):
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_summary_tab(), "Summary  (Ctrl+1)")
-        self.tabs.addTab(self._build_farm_tab(), "Farm  (Ctrl+2)")
-        self.tabs.addTab(self._build_other_tab(), "Island && Other  (Ctrl+3)")
-        self.tabs.addTab(self._build_history_tab(), "History  (Ctrl+4)")
+        self.tabs.addTab(self._build_farm_tab(), "Crops  (Ctrl+2)")
+        self.tabs.addTab(self._build_history_tab(), "History  (Ctrl+3)")
         main_layout.addWidget(self.tabs, stretch=1)
 
         status = QStatusBar()
         self.setStatusBar(status)
         self._shortcuts_hint = QLabel(
-            "Ctrl+1/2/3/4 Tabs  •  F5 / Ctrl+R Refresh  •  Ctrl+O Browse  •  X Hide to Tray  •  Ctrl+Q Quit"
+            "Ctrl+1/2/3 Tabs  •  F5 / Ctrl+R Refresh  •  Ctrl+O Browse  •  X Hide to Tray  •  Ctrl+Q Quit"
         )
         self._shortcuts_hint.setStyleSheet("color: #6b7280; padding-right: 6px;")
         status.addPermanentWidget(self._shortcuts_hint)
@@ -763,7 +889,7 @@ class StardewTrackerMainWindow(QMainWindow):
         self.empty_tiles_box.setVisible(False)
         layout.addWidget(self.empty_tiles_box)
 
-        sched_title = QLabel("Upcoming Farm Harvests")
+        sched_title = QLabel("Upcoming Harvests")
         sched_title.setObjectName("section-title")
         layout.addWidget(sched_title)
 
@@ -788,10 +914,22 @@ class StardewTrackerMainWindow(QMainWindow):
         controls = QHBoxLayout()
         controls.setSpacing(8)
 
+        self.farm_loc_combo = _ChevronComboBox()
+        self.farm_loc_combo.setMinimumWidth(155)
+        self.farm_loc_combo.addItem("All Locations")
+        self.farm_loc_combo.currentTextChanged.connect(self._render_farm_table)
+        self.farm_loc_combo.setVisible(False)
+        controls.addWidget(self.farm_loc_combo)
+
+        self._farm_search_timer = QTimer(self)
+        self._farm_search_timer.setSingleShot(True)
+        self._farm_search_timer.setInterval(150)
+        self._farm_search_timer.timeout.connect(self._render_farm_table)
+
         self.farm_search = QLineEdit()
-        self.farm_search.setPlaceholderText("Search crop, fertilizer, or coords...")
+        self.farm_search.setPlaceholderText("Search crop, location, fertilizer, or coords...")
         self.farm_search.setClearButtonEnabled(True)
-        self.farm_search.textChanged.connect(self._render_farm_table)
+        self.farm_search.textChanged.connect(lambda _t: self._farm_search_timer.start())
         controls.addWidget(self.farm_search, stretch=1)
 
         self.farm_status_combo = _ChevronComboBox()
@@ -869,66 +1007,11 @@ class StardewTrackerMainWindow(QMainWindow):
         layout.addWidget(self.farm_tree, stretch=1)
         return tab
 
-    def _build_other_tab(self) -> QWidget:
-        tab = QWidget()
-        tab.setObjectName("other-tab")
-        layout = QVBoxLayout(tab)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
+    def _build_history_tab(self) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
 
-        controls = QHBoxLayout()
-        controls.setSpacing(8)
-
-        self.other_loc_combo = _ChevronComboBox()
-        self.other_loc_combo.setMinimumWidth(160)
-        self.other_loc_combo.addItem("All Locations")
-        self.other_loc_combo.currentTextChanged.connect(self._render_other_table)
-        controls.addWidget(self.other_loc_combo)
-
-        self.other_search = QLineEdit()
-        self.other_search.setPlaceholderText("Search location, crop, fertilizer, or coords...")
-        self.other_search.setClearButtonEnabled(True)
-        self.other_search.textChanged.connect(self._render_other_table)
-        controls.addWidget(self.other_search, stretch=1)
-
-        self.other_status_combo = _ChevronComboBox()
-        self.other_status_combo.addItems(list(STATUS_FILTERS))
-        self.other_status_combo.currentTextChanged.connect(self._render_other_table)
-        controls.addWidget(self.other_status_combo)
-
-        self.other_count_lbl = QLabel("0 groups")
-        self.other_count_lbl.setObjectName("count-label")
-        self.other_count_lbl.setMinimumWidth(110)
-        self.other_count_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        controls.addWidget(self.other_count_lbl)
-
-        layout.addLayout(controls)
-
-        self.other_table = self._make_table(
-            "other",
-            [
-                "Location",
-                "Crop",
-                "Qty",
-                "Progress",
-                "Days Left",
-                "Harvest Date",
-                "Fert.",
-                "Dry",
-                "Coords",
-                "Notes",
-            ],
-            stretch_col=9,
-            progress_col=3,
-            fixed_widths={0: 140, 1: 155, 3: 135, 8: 135},
-        )
-        self.other_table.itemSelectionChanged.connect(self._on_other_selection_changed)
-        self.other_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.other_table.customContextMenuRequested.connect(self._on_other_context_menu)
-        layout.addWidget(self.other_table, stretch=1)
-        return tab
-
-    def _build_history_tab(self) -> QWidget:
         tab = QWidget()
         tab.setObjectName("history-tab")
         layout = QVBoxLayout(tab)
@@ -970,6 +1053,20 @@ class StardewTrackerMainWindow(QMainWindow):
         self.history_all_time_btn.clicked.connect(self._reset_history_filters)
         controls.addWidget(self.history_all_time_btn)
 
+        self.history_export_btn = QPushButton("Export CSV")
+        self.history_export_btn.setObjectName("menu-btn")
+        self.history_export_btn.setToolTip("Export filtered history days or selected day crops to CSV")
+        self.history_export_btn.setEnabled(False)
+        export_menu = QMenu(self.history_export_btn)
+        self._export_days_action = export_menu.addAction("Days Summary (Filtered)...")
+        self._export_days_action.setEnabled(False)
+        self._export_days_action.triggered.connect(self._export_history_days_csv)
+        self._export_crops_action = export_menu.addAction("Selected Day Crops...")
+        self._export_crops_action.setEnabled(False)
+        self._export_crops_action.triggered.connect(self._export_history_crops_csv)
+        self.history_export_btn.setMenu(export_menu)
+        controls.addWidget(self.history_export_btn)
+
         controls.addStretch(1)
 
         self.history_count_lbl = QLabel("0 days")
@@ -979,6 +1076,20 @@ class StardewTrackerMainWindow(QMainWindow):
         )
         controls.addWidget(self.history_count_lbl)
         layout.addLayout(controls)
+
+        period_box = QFrame()
+        period_box.setObjectName("info-box")
+        period_layout = QVBoxLayout(period_box)
+        period_layout.setContentsMargins(12, 8, 12, 8)
+        self.history_period_lbl = QLabel("<span style='color:#8b95a5'>No snapshots recorded yet.</span>")
+        self.history_period_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.history_period_lbl.setWordWrap(True)
+        period_layout.addWidget(self.history_period_lbl)
+        layout.addWidget(period_box)
+
+        self.history_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.history_splitter.setChildrenCollapsible(False)
+        self.history_splitter.setHandleWidth(6)
 
         self.history_table = self._make_table(
             "history",
@@ -995,13 +1106,20 @@ class StardewTrackerMainWindow(QMainWindow):
             stretch_col=7,
             fixed_widths={0: 150, 3: 140},
         )
-        self.history_table.setMinimumHeight(150)
+        self.history_table.setMinimumHeight(110)
         self.history_table.itemSelectionChanged.connect(self._on_history_selection_changed)
-        layout.addWidget(self.history_table, stretch=2)
+        self.history_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.history_table.customContextMenuRequested.connect(self._on_history_context_menu)
+        self.history_splitter.addWidget(self.history_table)
+
+        detail_panel = QWidget()
+        detail_layout = QVBoxLayout(detail_panel)
+        detail_layout.setContentsMargins(0, 2, 0, 0)
+        detail_layout.setSpacing(8)
 
         self.history_detail_title = QLabel("Day Details")
         self.history_detail_title.setObjectName("section-title")
-        layout.addWidget(self.history_detail_title)
+        detail_layout.addWidget(self.history_detail_title)
 
         diff_box = QFrame()
         diff_box.setObjectName("info-box")
@@ -1011,7 +1129,35 @@ class StardewTrackerMainWindow(QMainWindow):
         self.history_diff_lbl.setTextFormat(Qt.TextFormat.RichText)
         self.history_diff_lbl.setWordWrap(True)
         diff_layout.addWidget(self.history_diff_lbl)
-        layout.addWidget(diff_box)
+        detail_layout.addWidget(diff_box)
+
+        crop_controls = QHBoxLayout()
+        crop_controls.setSpacing(8)
+
+        self.history_crops_loc_combo = _ChevronComboBox()
+        self.history_crops_loc_combo.setMinimumWidth(150)
+        self.history_crops_loc_combo.addItem("All Locations")
+        self.history_crops_loc_combo.currentTextChanged.connect(self._render_history_crops_table)
+        crop_controls.addWidget(self.history_crops_loc_combo)
+
+        self.history_crops_search = QLineEdit()
+        self.history_crops_search.setPlaceholderText("Search crop, status, or fertilizer...")
+        self.history_crops_search.setClearButtonEnabled(True)
+        self._history_crops_search_timer = QTimer(self)
+        self._history_crops_search_timer.setSingleShot(True)
+        self._history_crops_search_timer.setInterval(150)
+        self._history_crops_search_timer.timeout.connect(self._render_history_crops_table)
+        self.history_crops_search.textChanged.connect(lambda _t: self._history_crops_search_timer.start())
+        crop_controls.addWidget(self.history_crops_search, stretch=1)
+
+        self.history_crops_count_lbl = QLabel("0 rows")
+        self.history_crops_count_lbl.setObjectName("count-label")
+        self.history_crops_count_lbl.setMinimumWidth(100)
+        self.history_crops_count_lbl.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        crop_controls.addWidget(self.history_crops_count_lbl)
+        detail_layout.addLayout(crop_controls)
 
         self.history_crops_table = self._make_table(
             "history_crops",
@@ -1027,11 +1173,25 @@ class StardewTrackerMainWindow(QMainWindow):
             stretch_col=6,
             fixed_widths={0: 135, 1: 150, 3: 155},
         )
-        self.history_crops_table.setMinimumHeight(150)
-        layout.addWidget(self.history_crops_table, stretch=3)
-        return tab
+        self.history_crops_table.setMinimumHeight(110)
+        detail_layout.addWidget(self.history_crops_table, stretch=1)
 
-    def _render_history_tab(self, farm_label: str, is_old_backup: bool = False) -> None:
+        self.history_splitter.addWidget(detail_panel)
+        self.history_splitter.setStretchFactor(0, 2)
+        self.history_splitter.setStretchFactor(1, 3)
+        self.history_splitter.setSizes([200, 310])
+
+        layout.addWidget(self.history_splitter, stretch=1)
+        scroll.setWidget(tab)
+        return scroll
+    
+    def _render_history_tab(
+        self,
+        farm_label: str,
+        is_old_backup: bool = False,
+        *,
+        preferred_snapshot_id: Optional[int] = None,
+    ) -> None:
         note = " <span style='color:#f87171'>('_old' backup is not recorded)</span>" if is_old_backup else ""
         self.history_farm_lbl.setText(
             f"Recorded daily 6:00 AM snapshots for <b>{html.escape(farm_label)}</b>{note}"
@@ -1039,15 +1199,32 @@ class StardewTrackerMainWindow(QMainWindow):
 
         if not self._current_save_key:
             self._history_snapshots = []
+            self._history_filtered_snapshots = []
             self._history_prev_map = {}
+            self._history_selected_snap = None
+            self._history_selected_crop_rows = []
+            self._history_filtered_crop_rows = []
             self.history_year_combo.blockSignals(True)
             self.history_year_combo.clear()
             self.history_year_combo.addItem("All Years", None)
             self.history_year_combo.blockSignals(False)
+            self.history_crops_loc_combo.blockSignals(True)
+            self.history_crops_loc_combo.clear()
+            self.history_crops_loc_combo.addItem("All Locations")
+            self.history_crops_loc_combo.blockSignals(False)
             self.history_all_time_btn.setEnabled(False)
+            self.history_table.blockSignals(True)
             self.history_table.setRowCount(0)
+            self.history_table.blockSignals(False)
             self.history_crops_table.setRowCount(0)
             self.history_count_lbl.setText("0 days")
+            self.history_crops_count_lbl.setText("0 rows")
+            self.history_period_lbl.setText("<span style='color:#8b95a5'>No snapshots recorded yet.</span>")
+            self.history_detail_title.setText("Day Details")
+            self.history_diff_lbl.setText(
+                "<span style='color:#8b95a5'>Select a day above to view details and changes.</span>"
+            )
+            self._update_history_export_state()
             return
 
         try:
@@ -1072,7 +1249,7 @@ class StardewTrackerMainWindow(QMainWindow):
         self.history_year_combo.setCurrentIndex(y_idx if y_idx >= 0 else 0)
         self.history_year_combo.blockSignals(False)
 
-        self._populate_history_table()
+        self._populate_history_table(preferred_snapshot_id=preferred_snapshot_id)
 
     def _reset_history_filters(self) -> None:
         self.history_year_combo.blockSignals(True)
@@ -1083,7 +1260,7 @@ class StardewTrackerMainWindow(QMainWindow):
         self.history_season_combo.blockSignals(False)
         self._populate_history_table()
 
-    def _populate_history_table(self) -> None:
+    def _populate_history_table(self, *, preferred_snapshot_id: Optional[int] = None) -> None:
         sel_year = self.history_year_combo.currentData()
         sel_season = self.history_season_combo.currentData()
         is_all_time = sel_year is None and sel_season is None
@@ -1095,15 +1272,17 @@ class StardewTrackerMainWindow(QMainWindow):
             if (sel_year is None or s.year == sel_year)
             and (sel_season is None or s.season == sel_season)
         ]
+        self._history_filtered_snapshots = list(filtered)
 
-        prev_selected_id: Optional[int] = None
-        selected = self.history_table.selectedItems()
-        if selected:
-            item0 = self.history_table.item(selected[0].row(), 0)
-            if item0 is not None:
-                val = item0.data(ROLE_SNAPSHOT_ID)
-                if isinstance(val, int):
-                    prev_selected_id = val
+        target_selected_id = preferred_snapshot_id
+        if target_selected_id is None:
+            selected = self.history_table.selectedItems()
+            if selected:
+                item0 = self.history_table.item(selected[0].row(), 0)
+                if item0 is not None:
+                    val = item0.data(ROLE_SNAPSHOT_ID)
+                    if isinstance(val, int):
+                        target_selected_id = val
 
         tbl = self.history_table
         tbl.blockSignals(True)
@@ -1220,10 +1399,10 @@ class StardewTrackerMainWindow(QMainWindow):
         self._apply_saved_sort("history", tbl)
 
         target_row = 0 if tbl.rowCount() > 0 else -1
-        if prev_selected_id is not None:
+        if target_selected_id is not None:
             for r in range(tbl.rowCount()):
                 it = tbl.item(r, 0)
-                if it is not None and it.data(ROLE_SNAPSHOT_ID) == prev_selected_id:
+                if it is not None and it.data(ROLE_SNAPSHOT_ID) == target_selected_id:
                     target_row = r
                     break
 
@@ -1237,16 +1416,13 @@ class StardewTrackerMainWindow(QMainWindow):
             self.history_count_lbl.setText(
                 f"0 of {total} day{'s' if total != 1 else ''}" if total else "0 days"
             )
+        elif is_all_time:
+            self.history_count_lbl.setText(f"{shown} day{'s' if shown != 1 else ''}")
         else:
-            peak = max(s.living_count for s in filtered)
-            if is_all_time:
-                self.history_count_lbl.setText(
-                    f"{shown} day{'s' if shown != 1 else ''}  •  Peak {peak} living"
-                )
-            else:
-                self.history_count_lbl.setText(
-                    f"{shown} of {total} day{'s' if total != 1 else ''}  •  Peak {peak} living"
-                )
+            self.history_count_lbl.setText(f"{shown} of {total} day{'s' if total != 1 else ''}")
+
+        stats = compute_period_stats(filtered)
+        self.history_period_lbl.setText(_format_history_period_html(stats, is_all_time, total))
 
         self._on_history_selection_changed()
         if shown == 0 and total > 0:
@@ -1257,11 +1433,20 @@ class StardewTrackerMainWindow(QMainWindow):
     def _on_history_selection_changed(self) -> None:
         selected = self.history_table.selectedItems()
         if not selected:
+            self._history_selected_snap = None
+            self._history_selected_crop_rows = []
+            self._history_filtered_crop_rows = []
             self.history_detail_title.setText("Day Details")
             self.history_diff_lbl.setText(
                 "<span style='color:#8b95a5'>Select a day above to view details and changes.</span>"
             )
+            self.history_crops_loc_combo.blockSignals(True)
+            self.history_crops_loc_combo.clear()
+            self.history_crops_loc_combo.addItem("All Locations")
+            self.history_crops_loc_combo.blockSignals(False)
             self.history_crops_table.setRowCount(0)
+            self.history_crops_count_lbl.setText("0 rows")
+            self._update_history_export_state()
             return
 
         item0 = self.history_table.item(selected[0].row(), 0)
@@ -1323,9 +1508,34 @@ class StardewTrackerMainWindow(QMainWindow):
             self.statusBar().showMessage(f"Failed to load crop rows: {exc}", 5000)
             return
 
+        self._history_selected_snap = snap
+        self._history_selected_crop_rows = rows
+
+        prev_loc = self.history_crops_loc_combo.currentText()
+        locs = sorted({cr.location_label for cr in rows})
+        self.history_crops_loc_combo.blockSignals(True)
+        self.history_crops_loc_combo.clear()
+        self.history_crops_loc_combo.addItem("All Locations")
+        for loc in locs:
+            self.history_crops_loc_combo.addItem(loc)
+        l_idx = self.history_crops_loc_combo.findText(prev_loc)
+        self.history_crops_loc_combo.setCurrentIndex(l_idx if l_idx >= 0 else 0)
+        self.history_crops_loc_combo.blockSignals(False)
+
+        self._render_history_crops_table()
+
+    def _render_history_crops_table(self) -> None:
+        loc_filter = self.history_crops_loc_combo.currentText()
+        query = self.history_crops_search.text().strip().lower()
+        all_rows = self._history_selected_crop_rows
+        filtered = [
+            cr for cr in all_rows if _matches_history_crop_filter(cr, loc_filter, query)
+        ]
+        self._history_filtered_crop_rows = filtered
+
         tbl = self.history_crops_table
         tbl.setRowCount(0)
-        for r_idx, cr in enumerate(rows):
+        for r_idx, cr in enumerate(filtered):
             if cr.dead:
                 status_text = "DEAD"
                 status_color = COLOR_RED
@@ -1400,6 +1610,175 @@ class StardewTrackerMainWindow(QMainWindow):
 
         self._apply_saved_sort("history_crops", tbl)
 
+        total = len(all_rows)
+        shown = len(filtered)
+        if total == 0:
+            self.history_crops_count_lbl.setText("0 rows")
+        elif shown == total:
+            self.history_crops_count_lbl.setText(f"{total} row{'s' if total != 1 else ''}")
+        else:
+            self.history_crops_count_lbl.setText(f"{shown} of {total} rows")
+
+        self._update_history_export_state()
+
+    def _update_history_export_state(self) -> None:
+        has_days = bool(self._history_filtered_snapshots)
+        has_crops = self._history_selected_snap is not None and bool(self._history_filtered_crop_rows)
+        self._export_days_action.setEnabled(has_days)
+        self._export_crops_action.setEnabled(has_crops)
+        crop_filtered = (
+            self.history_crops_loc_combo.currentText() != "All Locations"
+            or bool(self.history_crops_search.text().strip())
+        )
+        self._export_crops_action.setText(
+            "Selected Day Crops (Filtered)..." if crop_filtered else "Selected Day Crops..."
+        )
+        self.history_export_btn.setEnabled(has_days or has_crops)
+
+    def _on_history_context_menu(self, pos: QPoint) -> None:
+        item = self.history_table.itemAt(pos)
+        if item is None:
+            return
+        row = item.row()
+        self.history_table.selectRow(row)
+        item0 = self.history_table.item(row, 0)
+        snap_id = item0.data(ROLE_SNAPSHOT_ID) if item0 is not None else None
+        snap = next((s for s in self._history_snapshots if s.id == snap_id), None)
+        if snap is None:
+            return
+
+        menu = QMenu(self)
+        delete_action = menu.addAction(f"Delete Snapshot ({snap.date_label})...")
+        chosen = menu.exec(self.history_table.viewport().mapToGlobal(pos))
+        if chosen == delete_action:
+            self._confirm_delete_snapshot(snap)
+
+    def _confirm_delete_snapshot(self, snap: SnapshotSummary) -> None:
+        target_save_key = self._current_save_key
+        extra_note = ""
+        if self._latest_report_date == (snap.year, snap.season, snap.day):
+            extra_note = (
+                "\n\nNote: This matches the day currently loaded from your save file. "
+                "Refreshing or reloading the save will record it again."
+            )
+        reply = QMessageBox.warning(
+            self,
+            "Delete Snapshot",
+            f"Delete snapshot for {snap.date_label}?\n\n"
+            "This permanently removes this day and its crop/fertilizer records from history.db. "
+            "Neighboring day diffs will be recalculated automatically."
+            f"{extra_note}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        fallback_id: Optional[int] = None
+        tbl = self.history_table
+        current_row = -1
+        for r in range(tbl.rowCount()):
+            it = tbl.item(r, 0)
+            if it is not None and it.data(ROLE_SNAPSHOT_ID) == snap.id:
+                current_row = r
+                break
+        if current_row >= 0:
+            if current_row + 1 < tbl.rowCount():
+                fb_item = tbl.item(current_row + 1, 0)
+            elif current_row - 1 >= 0:
+                fb_item = tbl.item(current_row - 1, 0)
+            else:
+                fb_item = None
+            if fb_item is not None and isinstance(fb_item.data(ROLE_SNAPSHOT_ID), int):
+                fallback_id = int(fb_item.data(ROLE_SNAPSHOT_ID))
+
+        try:
+            deleted = self._history.delete_snapshot(snap.id)
+        except Exception as exc:
+            QMessageBox.critical(self, "Delete Failed", f"Could not delete snapshot:\n{exc}")
+            return
+
+        if not deleted:
+            self.statusBar().showMessage(f"Snapshot for {snap.date_label} was already removed.", 4000)
+            return
+
+        if self._current_save_key == target_save_key:
+            self._render_history_tab(
+                self._current_farm_label,
+                is_old_backup=self._current_is_old_backup,
+                preferred_snapshot_id=fallback_id,
+            )
+        self.statusBar().showMessage(f"Deleted snapshot: {snap.date_label}", 4000)
+
+    def _export_history_days_csv(self) -> None:
+        snapshots = self._history_filtered_snapshots
+        if not snapshots:
+            return
+        sel_year = self.history_year_combo.currentData()
+        sel_season = self.history_season_combo.currentData()
+        scope_parts: List[str] = []
+        if sel_year is not None:
+            scope_parts.append(f"y{sel_year}")
+        if sel_season is not None:
+            scope_parts.append(str(sel_season))
+        scope = "_".join(scope_parts) if scope_parts else "all_time"
+        default_name = f"{_safe_filename_slug(self._current_save_key or 'history')}_{scope}.csv"
+
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Filtered Days Summary to CSV",
+            str(self._last_export_dir / default_name),
+            "CSV Files (*.csv);;All Files (*)",
+        )
+        if not chosen:
+            return
+
+        out_path = Path(chosen)
+        self._last_export_dir = out_path.parent
+        try:
+            count = export_snapshots_csv(out_path, snapshots, self._history_prev_map)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export Failed", f"Could not write CSV file:\n{exc}")
+            return
+
+        self.statusBar().showMessage(f"Exported {count} day(s) to {out_path.name}", 5000)
+
+    def _export_history_crops_csv(self) -> None:
+        snap = self._history_selected_snap
+        rows = self._history_filtered_crop_rows
+        if snap is None or not rows:
+            return
+        crop_filtered = (
+            self.history_crops_loc_combo.currentText() != "All Locations"
+            or bool(self.history_crops_search.text().strip())
+        )
+        suffix = "_crops_filtered" if crop_filtered else "_crops"
+        default_name = (
+            f"{_safe_filename_slug(self._current_save_key or 'history')}"
+            f"_{snap.season}{snap.day}_y{snap.year}{suffix}.csv"
+        )
+
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Export Crops for {snap.date_label} to CSV",
+            str(self._last_export_dir / default_name),
+            "CSV Files (*.csv);;All Files (*)",
+        )
+        if not chosen:
+            return
+
+        out_path = Path(chosen)
+        self._last_export_dir = out_path.parent
+        try:
+            count = export_crop_rows_csv(out_path, snap, rows)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export Failed", f"Could not write CSV file:\n{exc}")
+            return
+
+        self.statusBar().showMessage(
+            f"Exported {count} crop row(s) for {snap.date_label} to {out_path.name}", 5000
+        )
+
     def _make_table(
         self,
         table_key: str,
@@ -1408,7 +1787,7 @@ class StardewTrackerMainWindow(QMainWindow):
         progress_col: Optional[int] = None,
         fixed_widths: Optional[Dict[int, int]] = None,
     ) -> QTableWidget:
-        tbl = QTableWidget(0, len(headers))
+        tbl = _NoChainTableWidget(0, len(headers))
         tbl.setHorizontalHeaderLabels(headers)
         tbl.setAlternatingRowColors(True)
         tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -1449,7 +1828,6 @@ class StardewTrackerMainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.tabs.setCurrentIndex(0))
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.tabs.setCurrentIndex(1))
         QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.tabs.setCurrentIndex(2))
-        QShortcut(QKeySequence("Ctrl+4"), self, activated=lambda: self.tabs.setCurrentIndex(3))
         QShortcut(QKeySequence("F5"), self, activated=self._on_refresh_clicked)
         QShortcut(QKeySequence("Ctrl+R"), self, activated=self._on_refresh_clicked)
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self._on_browse_clicked)
@@ -1597,7 +1975,7 @@ class StardewTrackerMainWindow(QMainWindow):
     @Slot()
     def _open_history_from_tray(self) -> None:
         self._restore_window()
-        self.tabs.setCurrentIndex(3)
+        self.tabs.setCurrentIndex(2)
 
     @Slot()
     def _quit_app(self) -> None:
@@ -1657,14 +2035,75 @@ class StardewTrackerMainWindow(QMainWindow):
                 pass
             self._watcher = None
 
+    def _clear_displayed_data(self, loading_label: str = "Loading...") -> None:
+        self._farm_groups = []
+        self._expanded_crops.clear()
+        self._current_save_key = None
+        self._current_farm_label = ""
+        self._current_is_old_backup = False
+        self._latest_report_date = None
+
+        self.setWindowTitle("Stardew Crop Tracker")
+        self.farm_title_lbl.setText("Stardew Crop Tracker")
+        self.meta_lbl.setText(html.escape(loading_label))
+        self.alert_lbl.setText("Waiting for save data...")
+        if bool(self.alert_banner.property("oldBackup")):
+            self.alert_banner.setProperty("oldBackup", False)
+            self.alert_lbl.setProperty("oldBackup", False)
+            _repolish(self.alert_banner)
+            _repolish(self.alert_lbl)
+
+        for card in (
+            self.kpi_living,
+            self.kpi_ready,
+            self.kpi_fert,
+            self.kpi_dry,
+            self.kpi_wither,
+        ):
+            card.update_card("—", "")
+
+        self.fert_summary_lbl.setText(
+            "<span style='color:#8b95a5'>No fertilizers loaded yet.</span>"
+        )
+        self.empty_tiles_box.setVisible(False)
+        self.empty_tiles_lbl.setText("")
+
+        self.schedule_table.setRowCount(0)
+
+        self.farm_tree.blockSignals(True)
+        self.farm_tree.clear()
+        self.farm_tree.blockSignals(False)
+        self.farm_count_lbl.setText("0 crops")
+
+        self.farm_loc_combo.blockSignals(True)
+        self.farm_loc_combo.clear()
+        self.farm_loc_combo.addItem("All Locations")
+        self.farm_loc_combo.setVisible(False)
+        self.farm_loc_combo.blockSignals(False)
+
+        self.history_season_combo.blockSignals(True)
+        self.history_season_combo.setCurrentIndex(0)
+        self.history_season_combo.blockSignals(False)
+        self._render_history_tab("—")
+        self.history_farm_lbl.setText(
+            "History snapshots will appear here once a save is loaded."
+        )
+
+        if self._tray_icon is not None:
+            self._tray_icon.setToolTip("Stardew Crop Tracker")
+        if self._tray_status_action is not None:
+            self._tray_status_action.setText(loading_label)
+
     def _switch_save(self, save_path: Path) -> None:
         self._stop_watcher()
         with self._state_lock:
             self._generation += 1
             self._latest_applied_seq = 0
             self._save_path = save_path
+            self._latest_report_date = None
             gen = self._generation
 
+        self._clear_displayed_data(f"Loading {save_path.name}...")
         self.refresh_btn.setEnabled(True)
         self._set_live_badge("LOADING", "loading")
         self.statusBar().showMessage(f"Loading {save_path.name}...")
@@ -1826,33 +2265,47 @@ class StardewTrackerMainWindow(QMainWindow):
             )
         self.statusBar().showMessage(f"{title}: {err_msg}", 6000)
 
+    def _rerender_table_for_key(self, key: str) -> None:
+        if key == "schedule":
+            self._render_schedule_table()
+        elif key == "farm":
+            self._render_farm_table()
+        elif key == "history":
+            self._populate_history_table()
+        elif key == "history_crops":
+            self._render_history_crops_table()
+
     def _on_header_clicked(self, key: str, table: QTableWidget, col: int) -> None:
         cur_col, cur_order = self._sort_state[key]
-        if cur_col == col:
-            new_order = (
-                Qt.SortOrder.DescendingOrder
-                if cur_order == Qt.SortOrder.AscendingOrder
-                else Qt.SortOrder.AscendingOrder
-            )
+        if cur_col != col:
+            self._sort_state[key] = (col, Qt.SortOrder.AscendingOrder)
+            table.horizontalHeader().setSortIndicator(col, Qt.SortOrder.AscendingOrder)
+            table.sortItems(col, Qt.SortOrder.AscendingOrder)
+        elif cur_order == Qt.SortOrder.AscendingOrder:
+            self._sort_state[key] = (col, Qt.SortOrder.DescendingOrder)
+            table.horizontalHeader().setSortIndicator(col, Qt.SortOrder.DescendingOrder)
+            table.sortItems(col, Qt.SortOrder.DescendingOrder)
         else:
-            new_order = Qt.SortOrder.AscendingOrder
-        self._sort_state[key] = (col, new_order)
-        table.horizontalHeader().setSortIndicator(col, new_order)
-        table.sortItems(col, new_order)
+            # 3rd click: reset back to default natural order
+            self._sort_state[key] = (-1, Qt.SortOrder.AscendingOrder)
+            table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+            self._rerender_table_for_key(key)
 
     def _on_farm_header_clicked(self, col: int) -> None:
         cur_col, cur_order = self._sort_state["farm"]
-        if cur_col == col:
-            new_order = (
-                Qt.SortOrder.DescendingOrder
-                if cur_order == Qt.SortOrder.AscendingOrder
-                else Qt.SortOrder.AscendingOrder
-            )
+        if cur_col != col:
+            self._sort_state["farm"] = (col, Qt.SortOrder.AscendingOrder)
+            self.farm_tree.header().setSortIndicator(col, Qt.SortOrder.AscendingOrder)
+            self.farm_tree.sortItems(col, Qt.SortOrder.AscendingOrder)
+        elif cur_order == Qt.SortOrder.AscendingOrder:
+            self._sort_state["farm"] = (col, Qt.SortOrder.DescendingOrder)
+            self.farm_tree.header().setSortIndicator(col, Qt.SortOrder.DescendingOrder)
+            self.farm_tree.sortItems(col, Qt.SortOrder.DescendingOrder)
         else:
-            new_order = Qt.SortOrder.AscendingOrder
-        self._sort_state["farm"] = (col, new_order)
-        self.farm_tree.header().setSortIndicator(col, new_order)
-        self.farm_tree.sortItems(col, new_order)
+            # 3rd click: reset back to default natural order
+            self._sort_state["farm"] = (-1, Qt.SortOrder.AscendingOrder)
+            self.farm_tree.header().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+            self._render_farm_table()
 
     @Slot()
     def farm_tree_expand_all(self) -> None:
@@ -1885,23 +2338,6 @@ class StardewTrackerMainWindow(QMainWindow):
                 f"{_format_tile_area(tiles)}",
                 7000,
             )
-
-    def _on_other_selection_changed(self) -> None:
-        selected = self.other_table.selectedItems()
-        if not selected:
-            return
-        row = selected[0].row()
-        loc_item = self.other_table.item(row, 0)
-        crop_item = self.other_table.item(row, 1)
-        coords_item = self.other_table.item(row, 8)
-        if loc_item and crop_item and coords_item:
-            tiles = coords_item.data(ROLE_TILES) or ()
-            if tiles:
-                self.statusBar().showMessage(
-                    f"Selected {loc_item.text()} • {crop_item.text()}  —  "
-                    f"{len(tiles)} tile{'s' if len(tiles) != 1 else ''}: {coords_item.text()}",
-                    7000,
-                )
 
     def _show_tiles_context_menu(
         self,
@@ -1944,25 +2380,6 @@ class StardewTrackerMainWindow(QMainWindow):
         self._show_tiles_context_menu(
             self.farm_tree.viewport().mapToGlobal(pos),
             str(label),
-            tuple(tiles),
-        )
-
-    def _on_other_context_menu(self, pos: QPoint) -> None:
-        item = self.other_table.itemAt(pos)
-        if item is None:
-            return
-        row = item.row()
-        self.other_table.selectRow(row)
-        loc_item = self.other_table.item(row, 0)
-        crop_item = self.other_table.item(row, 1)
-        coords_item = self.other_table.item(row, 8)
-        if not (loc_item and crop_item and coords_item):
-            return
-        label = f"{loc_item.text()} • {crop_item.text()}"
-        tiles = coords_item.data(ROLE_TILES) or ()
-        self._show_tiles_context_menu(
-            self.other_table.viewport().mapToGlobal(pos),
-            label,
             tuple(tiles),
         )
 
@@ -2073,27 +2490,25 @@ class StardewTrackerMainWindow(QMainWindow):
         else:
             self.empty_tiles_box.setVisible(False)
 
-        farm_records = [r for r in report.records if r.location == "Farm"]
-        other_records = [r for r in report.records if r.location != "Farm"]
-        self._farm_groups = group_crops(farm_records, report.season, report.day, report.year)
-        self._other_groups = group_crops(
-            other_records, report.season, report.day, report.year, include_location=True
+        crop_records = [r for r in report.records if r.dead or not r.is_forage]
+        self._farm_groups = group_crops(
+            crop_records, report.season, report.day, report.year, include_location=True
         )
 
-        prev_loc = self.other_loc_combo.currentText()
-        locs = sorted({g.location_label for g in self._other_groups})
-        self.other_loc_combo.blockSignals(True)
-        self.other_loc_combo.clear()
-        self.other_loc_combo.addItem("All Locations")
+        locs = sorted({g.location_label for g in self._farm_groups})
+        prev_loc = self.farm_loc_combo.currentText()
+        self.farm_loc_combo.blockSignals(True)
+        self.farm_loc_combo.clear()
+        self.farm_loc_combo.addItem("All Locations")
         for loc in locs:
-            self.other_loc_combo.addItem(loc)
-        idx = self.other_loc_combo.findText(prev_loc)
-        self.other_loc_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        self.other_loc_combo.blockSignals(False)
+            self.farm_loc_combo.addItem(loc)
+        idx = self.farm_loc_combo.findText(prev_loc)
+        self.farm_loc_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.farm_loc_combo.setVisible(len(locs) > 1)
+        self.farm_loc_combo.blockSignals(False)
 
         self._render_schedule_table()
         self._render_farm_table()
-        self._render_other_table()
 
         self._current_save_key = self._history.save_key_for_path(report.save_path)
         backfilled_label: Optional[str] = None
@@ -2125,7 +2540,11 @@ class StardewTrackerMainWindow(QMainWindow):
                 self._history.record_report(report)
             except Exception as exc:
                 self.statusBar().showMessage(f"History save failed: {exc}", 5000)
-
+        
+        self._current_farm_label = report.farm_label
+        self._current_is_old_backup = report.is_old_backup
+        if not report.is_old_backup:
+            self._latest_report_date = (report.year, report.season, report.day)
         self._render_history_tab(report.farm_label, is_old_backup=report.is_old_backup)
         self._update_tray_info(report)
 
@@ -2160,11 +2579,17 @@ class StardewTrackerMainWindow(QMainWindow):
                 by_day[g.days_left].append(g)
 
         tbl = self.schedule_table
+        tbl.setUpdatesEnabled(False)
         tbl.setRowCount(0)
         for row_idx, dleft in enumerate(sorted(by_day.keys())):
             day_groups = by_day[dleft]
             total_qty = sum(g.qty for g in day_groups)
-            breakdown = ", ".join(f"{g.qty} {g.crop_name}" for g in day_groups)
+            breakdown = ", ".join(
+                f"{g.qty} {g.crop_name}"
+                if g.location_label == "Farm"
+                else f"{g.qty} {g.crop_name} ({g.location_label})"
+                for g in day_groups
+            )
             date_str = day_groups[0].harvest_date
 
             days_text = "READY NOW" if dleft == 0 else f"{dleft} day{'s' if dleft != 1 else ''}"
@@ -2195,6 +2620,7 @@ class StardewTrackerMainWindow(QMainWindow):
             )
 
         self._apply_saved_sort("schedule", tbl)
+        tbl.setUpdatesEnabled(True)
 
     def _populate_leaf_tree_item(
         self,
@@ -2262,30 +2688,44 @@ class StardewTrackerMainWindow(QMainWindow):
         item.setData(0, ROLE_LABEL, selection_label)
 
     def _render_farm_table(self) -> None:
+        loc_filter = self.farm_loc_combo.currentText()
         query = self.farm_search.text().strip().lower()
         status = self.farm_status_combo.currentText()
-        filtering = bool(query) or status != "All"
-        filtered = [g for g in self._farm_groups if _matches_filter(g, query, status)]
+        filtering = bool(query) or status != "All" or loc_filter != "All Locations"
+        filtered = [
+            g
+            for g in self._farm_groups
+            if (loc_filter == "All Locations" or g.location_label == loc_filter)
+            and _matches_filter(g, query, status)
+        ]
 
-        by_crop: Dict[str, List[CropGroup]] = defaultdict(list)
+        def _display_name(loc_label: str, cname: str) -> str:
+            return cname if loc_label == "Farm" else f"{cname} [{loc_label}]"
+
+        by_crop: Dict[Tuple[str, str], List[CropGroup]] = defaultdict(list)
         for g in filtered:
-            by_crop[g.crop_name].append(g)
+            by_crop[(g.location_label, g.crop_name)].append(g)
 
         # Natural order: crops with earliest living harvest first, then dead-only crops
-        def crop_order(crop_name: str) -> Tuple[int, int, str]:
-            batches = by_crop[crop_name]
+        def crop_order(key: Tuple[str, str]) -> Tuple[int, int, str, str]:
+            loc_label, cname = key
+            batches = by_crop[key]
             living = [g for g in batches if not g.dead]
             if not living:
-                return (2, 9999, crop_name.lower())
+                return (2, 9999, cname.lower(), loc_label.lower())
             earliest = min(g.days_left if g.days_left is not None else 9999 for g in living)
-            return (0 if earliest == 0 else 1, earliest, crop_name.lower())
+            return (0 if earliest == 0 else 1, earliest, cname.lower(), loc_label.lower())
 
         tree = self.farm_tree
+        tree.setUpdatesEnabled(False)
         tree.blockSignals(True)
         tree.clear()
 
-        for crop_name in sorted(by_crop.keys(), key=crop_order):
-            batches = sorted(by_crop[crop_name], key=lambda g: _days_item_and_sort(g)[3])
+        for key in sorted(by_crop.keys(), key=crop_order):
+            loc_label, crop_name = key
+            disp_name = _display_name(loc_label, crop_name)
+            crop_key_str = f"{loc_label}::{crop_name}"
+            batches = sorted(by_crop[key], key=lambda g: _days_item_and_sort(g)[3])
 
             if len(batches) == 1:
                 g = batches[0]
@@ -2293,11 +2733,11 @@ class StardewTrackerMainWindow(QMainWindow):
                 self._populate_leaf_tree_item(
                     row,
                     g,
-                    first_col_text=g.crop_name,
+                    first_col_text=disp_name,
                     first_col_color=COLOR_WHITE,
                     first_col_bold=True,
-                    first_col_sort=g.crop_name.lower(),
-                    selection_label=f"{g.crop_name} ({g.harvest_date})" if not g.dead else f"{g.crop_name} (DEAD)",
+                    first_col_sort=disp_name.lower(),
+                    selection_label=f"{disp_name} ({g.harvest_date})" if not g.dead else f"{disp_name} (DEAD)",
                 )
                 tree.addTopLevelItem(row)
                 continue
@@ -2317,14 +2757,14 @@ class StardewTrackerMainWindow(QMainWindow):
                     fert_counter[fname] += cnt
 
             parent = _SortableTreeItem()
-            parent.setData(0, ROLE_CROP_KEY, crop_name)
+            parent.setData(0, ROLE_CROP_KEY, crop_key_str)
             parent.setData(0, ROLE_TILES, all_tiles)
-            parent.setData(0, ROLE_LABEL, f"{crop_name} ({len(batches)} batches)")
+            parent.setData(0, ROLE_LABEL, f"{disp_name} ({len(batches)} batches)")
 
             parent.set_cell(
                 0,
-                f"{crop_name}  ({len(batches)} batches)",
-                sort_key=crop_name.lower(),
+                f"{disp_name}  ({len(batches)} batches)",
+                sort_key=disp_name.lower(),
                 color=COLOR_WHITE,
                 bold=True,
             )
@@ -2436,9 +2876,10 @@ class StardewTrackerMainWindow(QMainWindow):
                 parent.addChild(child)
 
             tree.addTopLevelItem(parent)
-            parent.setExpanded(filtering or crop_name in self._expanded_crops)
+            parent.setExpanded(filtering or crop_key_str in self._expanded_crops)
 
         tree.blockSignals(False)
+        tree.setUpdatesEnabled(True)
 
         self.farm_count_lbl.setText(
             f"{len(by_crop)} crop{'s' if len(by_crop) != 1 else ''} • {len(filtered)}/{len(self._farm_groups)} batches"
@@ -2450,95 +2891,6 @@ class StardewTrackerMainWindow(QMainWindow):
             tree.sortItems(col, order)
         else:
             tree.header().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
-
-    def _render_other_table(self) -> None:
-        loc_filter = self.other_loc_combo.currentText()
-        query = self.other_search.text().strip().lower()
-        status = self.other_status_combo.currentText()
-        filtered = [
-            g
-            for g in self._other_groups
-            if (loc_filter == "All Locations" or g.location_label == loc_filter)
-            and _matches_filter(g, query, status)
-        ]
-
-        tbl = self.other_table
-        tbl.setRowCount(0)
-        for row_idx, g in enumerate(filtered):
-            ratio, p_label, p_status = _progress_data(g)
-            days_text, days_color, days_bold, days_sort = _days_item_and_sort(g)
-            notes_text, notes_color = _notes_plain_and_color(g)
-            area_text = _format_tile_area(g.tiles)
-
-            tbl.insertRow(row_idx)
-            tbl.setItem(row_idx, 0, _SortableItem(g.location_label, color=COLOR_CYAN))
-            tbl.setItem(row_idx, 1, _SortableItem(g.crop_name, color=COLOR_WHITE, bold=True))
-            tbl.setItem(
-                row_idx,
-                2,
-                _SortableItem(
-                    str(g.qty),
-                    sort_key=g.qty,
-                    color=COLOR_WHITE,
-                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                ),
-            )
-            prog_item = _SortableItem("", sort_key=ratio)
-            prog_item.setData(ROLE_PROGRESS, (ratio, p_label, p_status))
-            tbl.setItem(row_idx, 3, prog_item)
-
-            tbl.setItem(
-                row_idx,
-                4,
-                _SortableItem(days_text, sort_key=days_sort, color=days_color, bold=days_bold),
-            )
-            tbl.setItem(
-                row_idx,
-                5,
-                _SortableItem(g.harvest_date, sort_key=days_sort, color=COLOR_WHITE),
-            )
-            tbl.setItem(
-                row_idx,
-                6,
-                _SortableItem(
-                    str(g.fert_count),
-                    sort_key=g.fert_count,
-                    color=COLOR_MAGENTA if g.fert_count else COLOR_DIM,
-                    bold=bool(g.fert_count),
-                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                ),
-            )
-            tbl.setItem(
-                row_idx,
-                7,
-                _SortableItem(
-                    str(g.dry_count),
-                    sort_key=g.dry_count,
-                    color=COLOR_YELLOW if g.dry_count else COLOR_DIM,
-                    bold=bool(g.dry_count),
-                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                ),
-            )
-            coords_item = _SortableItem(
-                area_text,
-                sort_key=g.tiles[0] if g.tiles else (9999, 9999),
-                color=COLOR_CYAN,
-            )
-            coords_item.setData(ROLE_TILES, g.tiles)
-            tbl.setItem(row_idx, 8, coords_item)
-            tbl.setItem(
-                row_idx,
-                9,
-                _SortableItem(
-                    notes_text,
-                    sort_key=notes_text.lower(),
-                    color=notes_color,
-                    bold=g.wither_risk,
-                ),
-            )
-
-        self.other_count_lbl.setText(f"{len(filtered)} of {len(self._other_groups)} groups")
-        self._apply_saved_sort("other", tbl)
 
     # ===== Cleanup =====
 

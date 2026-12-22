@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import csv
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from parser import SaveReport, group_crops
 
@@ -129,6 +131,48 @@ class SnapshotDiff:
     fert_deltas: List[Tuple[str, int]]
     days_elapsed: int = 1
 
+@dataclass(frozen=True)
+class PeriodStats:
+    days_count: int
+    peak_living: int
+    avg_fert_pct: Optional[float]
+    dry_days: int
+    net_living_delta: Optional[int]
+    net_ready_delta: Optional[int]
+    first_date: str
+    last_date: str
+
+
+def compute_period_stats(snapshots: Sequence[SnapshotSummary]) -> PeriodStats:
+    """Compute aggregate KPIs for the currently filtered snapshots."""
+    if not snapshots:
+        return PeriodStats(
+            days_count=0,
+            peak_living=0,
+            avg_fert_pct=None,
+            dry_days=0,
+            net_living_delta=None,
+            net_ready_delta=None,
+            first_date="",
+            last_date="",
+        )
+
+    ordered = sorted(snapshots, key=lambda s: s.sort_key)
+    active = [s for s in ordered if s.living_count > 0]
+    avg_fert_pct = sum(s.fert_pct for s in active) / len(active) if active else None
+    dry_days = sum(1 for s in ordered if s.dry_count > 0)
+    has_span = len(ordered) >= 2
+    return PeriodStats(
+        days_count=len(ordered),
+        peak_living=max(s.living_count for s in ordered),
+        avg_fert_pct=avg_fert_pct,
+        dry_days=dry_days,
+        net_living_delta=(ordered[-1].living_count - ordered[0].living_count) if has_span else None,
+        net_ready_delta=(ordered[-1].ready_count - ordered[0].ready_count) if has_span else None,
+        first_date=ordered[0].date_label,
+        last_date=ordered[-1].date_label,
+    )
+
 
 def _abs_day(snap: SnapshotSummary) -> Optional[int]:
     season_idx = SEASON_ORDER.get(snap.season)
@@ -219,6 +263,127 @@ def format_diff_summary(diff: Optional[SnapshotDiff]) -> str:
         return f"[{diff.days_elapsed}d gap] {summary}"
     return summary
 
+def _utc_to_local_str(utc_str: str) -> str:
+    """Convert a SQLite UTC timestamp ('YYYY-MM-DD HH:MM:SS') to OS local time."""
+    raw = (utc_str or "").strip()
+    if not raw:
+        return ""
+    try:
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return raw
+
+
+def export_snapshots_csv(
+    path: Path,
+    snapshots: Sequence[SnapshotSummary],
+    prev_map: Dict[int, Optional[SnapshotSummary]],
+) -> int:
+    """Export snapshots ordered oldest -> newest in UTF-8-SIG for Excel compatibility."""
+    ordered = sorted(snapshots, key=lambda s: s.sort_key)
+    headers = [
+        "Date",
+        "Year",
+        "Season",
+        "Day",
+        "Living",
+        "Living Delta",
+        "Ready",
+        "Ready Delta",
+        "Fertilized",
+        "Fert Delta",
+        "Fert %",
+        "Dry",
+        "Dry Delta",
+        "Dead",
+        "Dead Delta",
+        "Wither Risk",
+        "Wither Delta",
+        "Days Gap",
+        "Changes Summary",
+        "Save Modified (Local)",
+        "Captured At (Local)",
+    ]
+    with Path(path).open("w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(headers)
+        for snap in ordered:
+            diff = compute_snapshot_diff(prev_map.get(snap.id), snap)
+            writer.writerow(
+                [
+                    snap.date_label,
+                    snap.year,
+                    snap.season.title(),
+                    snap.day,
+                    snap.living_count,
+                    diff.living_delta if diff is not None else "",
+                    snap.ready_count,
+                    diff.ready_delta if diff is not None else "",
+                    snap.fert_count,
+                    diff.fert_delta if diff is not None else "",
+                    round(snap.fert_pct, 1),
+                    snap.dry_count,
+                    diff.dry_delta if diff is not None else "",
+                    snap.dead_count,
+                    diff.dead_delta if diff is not None else "",
+                    snap.wither_risk,
+                    diff.wither_delta if diff is not None else "",
+                    diff.days_elapsed if diff is not None else "",
+                    format_diff_summary(diff),
+                    snap.save_mtime,
+                    _utc_to_local_str(snap.captured_at),
+                ]
+            )
+    return len(ordered)
+
+
+def export_crop_rows_csv(
+    path: Path,
+    snapshot: SnapshotSummary,
+    rows: Sequence[CropSnapshotRow],
+) -> int:
+    """Export crop detail rows for a single snapshot in UTF-8-SIG for Excel compatibility."""
+    headers = [
+        "Snapshot Date",
+        "Location",
+        "Crop",
+        "Qty",
+        "Dead",
+        "Days Left",
+        "Total Days",
+        "Harvest Date",
+        "Regrow Days",
+        "Wither Risk",
+        "Fertilized",
+        "Dry",
+        "Fertilizer Details",
+    ]
+    with Path(path).open("w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(headers)
+        for cr in rows:
+            writer.writerow(
+                [
+                    snapshot.date_label,
+                    cr.location_label,
+                    cr.crop_name,
+                    cr.qty,
+                    "Yes" if cr.dead else "No",
+                    "" if cr.days_left is None else cr.days_left,
+                    cr.total_days,
+                    cr.harvest_date,
+                    cr.regrow_days,
+                    "Yes" if cr.wither_risk else "No",
+                    cr.fert_count,
+                    cr.dry_count,
+                    cr.fert_summary if cr.fert_summary else "no fertilizer",
+                ]
+            )
+    return len(rows)
 
 class HistoryStore:
     def __init__(self, db_path: Path = DEFAULT_DB_PATH) -> None:
@@ -237,6 +402,15 @@ class HistoryStore:
 
     def close(self) -> None:
         self._conn.close()
+
+    def delete_snapshot(self, snapshot_id: int) -> bool:
+        """Delete a single snapshot and its cascaded crop/fertilizer rows."""
+        self._conn.execute("PRAGMA foreign_keys = ON;")
+        with self._conn:
+            cursor = self._conn.execute(
+                "DELETE FROM snapshots WHERE id = ?", (snapshot_id,)
+            )
+            return cursor.rowcount > 0
 
     def record_report(
         self,
@@ -257,23 +431,12 @@ class HistoryStore:
         save_key = self.save_key_for_path(report.save_path)
         # Keep non-forage living crops + dead crops so totals match SaveReport KPIs
         crop_records = [r for r in report.records if r.dead or not r.is_forage]
-        farm_records = [r for r in crop_records if r.location == "Farm"]
-        other_records = [r for r in crop_records if r.location != "Farm"]
-        groups = (
-            group_crops(
-                farm_records,
-                report.season,
-                report.day,
-                report.year,
-                include_location=False,
-            )
-            + group_crops(
-                other_records,
-                report.season,
-                report.day,
-                report.year,
-                include_location=True,
-            )
+        groups = group_crops(
+            crop_records,
+            report.season,
+            report.day,
+            report.year,
+            include_location=True,
         )
 
         living_count = len(report.living_crops)

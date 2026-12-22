@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -15,6 +16,71 @@ from lxml import etree
 XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
 NS = {"xsi": XSI_NS}
 SEASONS = ("spring", "summer", "fall", "winter")
+KNOWN_OUTDOOR_LOCATIONS = frozenset(
+    {
+        "Farm",
+        "Town",
+        "Forest",
+        "Beach",
+        "Mountain",
+        "BusStop",
+        "Backwoods",
+        "Railroad",
+        "Desert",
+        "Woods",
+        "BugLand",
+    }
+)
+KNOWN_INDOOR_LOCATIONS = frozenset(
+    {
+        "FarmHouse",
+        "Greenhouse",
+        "FarmCave",
+        "CommunityCenter",
+        "JojaMart",
+        "Tunnel",
+        "Sewer",
+        "Mine",
+        "SkullCave",
+        "WitchHut",
+        "WizardHouse",
+        "WizardHouseBasement",
+        "AnimalShop",
+        "SeedShop",
+        "ScienceHouse",
+        "Blacksmith",
+        "Saloon",
+        "HaleyHouse",
+        "SamHouse",
+        "JoshHouse",
+        "Trailer",
+        "Trailer_Big",
+        "ManorHouse",
+        "ElliottHouse",
+        "LeahHouse",
+        "Tent",
+        "BathHouse_Entry",
+        "BathHouse_MensLocker",
+        "BathHouse_WomensLocker",
+        "BathHouse_Pool",
+        "Club",
+        "SandyHouse",
+        "Hospital",
+        "HarveyRoom",
+        "FishShop",
+        "AdventureGuild",
+        "Submarine",
+        "ArchaeologyHouse",
+        "MasteryCave",
+        "BoatTunnel",
+        "Sunroom",
+        "Caldera",
+    }
+)
+SINGLETON_NO_INDEX = frozenset({"Greenhouse", "FarmHouse", "Cellar"})
+_TRAILING_GUID_RE = re.compile(
+    r"[-_\s]*[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 DATA_FILE = Path(__file__).resolve().parent / "data" / "crops_data.json"
 XML_PARSER = etree.XMLParser(huge_tree=True, resolve_entities=False, no_network=True)
 
@@ -42,6 +108,7 @@ class CropRecord:
     fertilizer_name: Optional[str]
     x: int = 0
     y: int = 0
+    is_outdoors: Optional[bool] = None
 
     @property
     def location_label(self) -> str:
@@ -191,8 +258,17 @@ def add_game_days(season: str, day: int, year: int, offset: int) -> Tuple[str, i
 def will_wither_before_harvest(rec: CropRecord, season: str, day: int) -> bool:
     if rec.dead or rec.days_left is None or rec.days_left == 0:
         return False
-    if rec.is_pot or rec.location == "Greenhouse" or rec.location.startswith("Island"):
+    if (
+        rec.location == "Greenhouse"
+        or rec.location.startswith("Greenhouse #")
+        or rec.location.startswith("Island")
+    ):
         return False
+    if rec.is_pot:
+        if rec.is_outdoors is False:
+            return False
+        if rec.is_outdoors is None and rec.location not in KNOWN_OUTDOOR_LOCATIONS:
+            return False
     if day + rec.days_left <= 28 or not rec.valid_seasons:
         return False
 
@@ -235,23 +311,77 @@ def find_save_files() -> List[Path]:
     return saves
 
 
-def iter_locations(root: etree._Element) -> Iterator[Tuple[str, etree._Element]]:
-    def walk(loc_elem: etree._Element, display_name: str) -> Iterator[Tuple[str, etree._Element]]:
-        yield display_name, loc_elem
+def _building_base_name(bld: etree._Element, indoors: etree._Element) -> str:
+    raw = (
+        bld.findtext("buildingType")
+        or indoors.findtext("name")
+        or indoors.findtext("uniqueName")
+        or "Building"
+    ).strip()
+    cleaned = _TRAILING_GUID_RE.sub("", raw).strip()
+    return cleaned or "Building"
+
+
+def _resolve_is_outdoors(
+    loc_elem: etree._Element,
+    loc_name: str,
+    *,
+    is_building_interior: bool,
+) -> bool:
+    raw_outdoors = loc_elem.findtext("isOutdoors")
+    if raw_outdoors is not None and raw_outdoors.strip():
+        return raw_outdoors.strip().lower() == "true"
+    if parse_bool(loc_elem, "isGreenhouse"):
+        return False
+    if is_building_interior:
+        return False
+    if loc_name in KNOWN_INDOOR_LOCATIONS or loc_name.startswith("Cellar"):
+        return False
+    return True
+
+
+def iter_locations(root: etree._Element) -> Iterator[Tuple[str, etree._Element, bool]]:
+    building_totals: Counter[str] = Counter()
+
+    def count_buildings(loc_elem: etree._Element) -> None:
         for bld in loc_elem.findall("./buildings/Building"):
             indoors = bld.find("indoors")
             if indoors is not None:
-                bname = (
-                    indoors.findtext("uniqueName")
-                    or bld.findtext("buildingType")
-                    or indoors.findtext("name")
-                    or "Building"
-                )
-                yield from walk(indoors, bname)
+                building_totals[_building_base_name(bld, indoors)] += 1
+                count_buildings(indoors)
 
-    for loc in root.findall("./locations/GameLocation"):
+    top_locations = root.findall("./locations/GameLocation")
+    for loc in top_locations:
+        count_buildings(loc)
+
+    building_seen: Counter[str] = Counter()
+
+    def walk(
+        loc_elem: etree._Element,
+        display_name: str,
+        *,
+        is_building_interior: bool,
+    ) -> Iterator[Tuple[str, etree._Element, bool]]:
+        is_outdoors = _resolve_is_outdoors(
+            loc_elem,
+            display_name,
+            is_building_interior=is_building_interior,
+        )
+        yield display_name, loc_elem, is_outdoors
+        for bld in loc_elem.findall("./buildings/Building"):
+            indoors = bld.find("indoors")
+            if indoors is not None:
+                base = _building_base_name(bld, indoors)
+                building_seen[base] += 1
+                if building_totals[base] == 1 and base in SINGLETON_NO_INDEX:
+                    bname = base
+                else:
+                    bname = f"{base} #{building_seen[base]}"
+                yield from walk(indoors, bname, is_building_interior=True)
+
+    for loc in top_locations:
         loc_name = (loc.findtext("name") or "Unknown").strip()
-        yield from walk(loc, loc_name)
+        yield from walk(loc, loc_name, is_building_interior=False)
 
 
 def parse_fertilizer(hoe_dirt: etree._Element, db: CropDatabase) -> Optional[str]:
@@ -268,6 +398,7 @@ def parse_crop_record(
     db: CropDatabase,
     x: int = 0,
     y: int = 0,
+    is_outdoors: Optional[bool] = None,
 ) -> Optional[CropRecord]:
     crop_elem = hoe_dirt.find("crop")
     if crop_elem is None:
@@ -298,6 +429,7 @@ def parse_crop_record(
             fertilizer_name=fert_name,
             x=x,
             y=y,
+            is_outdoors=is_outdoors,
         )
 
     raw_harvest = clean_id(crop_elem.findtext("indexOfHarvest"))
@@ -363,6 +495,7 @@ def parse_crop_record(
         fertilizer_name=fert_name,
         x=x,
         y=y,
+        is_outdoors=is_outdoors,
     )
 
 
@@ -386,13 +519,21 @@ def parse_save(save_path: Path) -> SaveReport:
     empty_fertilized_tiles: Dict[str, Counter[str]] = defaultdict(Counter)
     xsi_type_attr = f"{{{XSI_NS}}}type"
 
-    for loc_name, loc_elem in iter_locations(root):
+    for loc_name, loc_elem, is_outdoors in iter_locations(root):
         for item in loc_elem.findall("./terrainFeatures/item"):
             hd = item.find("./value/TerrainFeature")
             if hd is None or hd.get(xsi_type_attr) != "HoeDirt":
                 continue
             tx, ty = parse_tile_coords(item)
-            rec = parse_crop_record(hd, loc_name, is_pot=False, db=db, x=tx, y=ty)
+            rec = parse_crop_record(
+                hd,
+                loc_name,
+                is_pot=False,
+                db=db,
+                x=tx,
+                y=ty,
+                is_outdoors=is_outdoors,
+            )
             if rec is not None:
                 records.append(rec)
             else:
@@ -412,7 +553,15 @@ def parse_save(save_path: Path) -> SaveReport:
                 if nested is not None:
                     hd = nested
             tx, ty = parse_tile_coords(item)
-            rec = parse_crop_record(hd, loc_name, is_pot=True, db=db, x=tx, y=ty)
+            rec = parse_crop_record(
+                hd,
+                loc_name,
+                is_pot=True,
+                db=db,
+                x=tx,
+                y=ty,
+                is_outdoors=is_outdoors,
+            )
             if rec is not None:
                 records.append(rec)
             else:
@@ -498,7 +647,7 @@ def group_crops(
                 fert_count=sum(f_counter.values()),
                 fert_breakdown=tuple(f_counter.most_common()),
                 harvest_date=date_str,
-                wither_risk=will_wither_before_harvest(sample, season, day),
+                wither_risk=any(will_wither_before_harvest(r, season, day) for r in grp),
                 tiles=tiles,
             )
         )

@@ -93,6 +93,16 @@ QPushButton#primary-btn:hover {
     border-color: #3ddc84;
 }
 
+QPushButton#menu-btn {
+    padding-right: 24px;
+}
+
+QPushButton#menu-btn::menu-indicator {
+    subcontrol-origin: padding;
+    subcontrol-position: right center;
+    right: 8px;
+}
+
 QLineEdit {
     background-color: #121720;
     color: #f1f5f9;
@@ -368,6 +378,24 @@ QTreeWidget::branch:open:has-children:has-siblings {
     image: none;
 }
 
+/* ===== Splitters ===== */
+QSplitter::handle:vertical {
+    background: transparent;
+    height: 6px;
+    margin: 0px;
+    border: none;
+}
+
+QSplitter::handle:vertical:hover,
+QSplitter::handle:vertical:pressed {
+    background: transparent;
+}
+
+QSplitter::handle:vertical:hover,
+QSplitter::handle:vertical:pressed {
+    background-color: #56d4dd;
+}
+
 /* ===== Scroll Areas & Scrollbars ===== */
 QScrollArea {
     background: transparent;
@@ -375,19 +403,24 @@ QScrollArea {
 }
 
 QScrollBar:vertical {
-    background-color: #141923;
-    width: 10px;
+    background-color: #10151e;
+    width: 11px;
     margin: 2px;
+    border-radius: 5px;
 }
 
 QScrollBar::handle:vertical {
-    background-color: #334057;
+    background-color: #475875;
     border-radius: 5px;
     min-height: 28px;
 }
 
 QScrollBar::handle:vertical:hover {
-    background-color: #465775;
+    background-color: #5e7499;
+}
+
+QScrollBar::handle:vertical:pressed {
+    background-color: #56d4dd;
 }
 
 QScrollBar::add-line:vertical,
@@ -395,25 +428,40 @@ QScrollBar::sub-line:vertical {
     height: 0px;
 }
 
+QScrollBar::add-page:vertical,
+QScrollBar::sub-page:vertical {
+    background: none;
+}
+
 QScrollBar:horizontal {
-    background-color: #141923;
-    height: 10px;
+    background-color: #10151e;
+    height: 11px;
     margin: 2px;
+    border-radius: 5px;
 }
 
 QScrollBar::handle:horizontal {
-    background-color: #334057;
+    background-color: #475875;
     border-radius: 5px;
     min-width: 28px;
 }
 
 QScrollBar::handle:horizontal:hover {
-    background-color: #465775;
+    background-color: #5e7499;
+}
+
+QScrollBar::handle:horizontal:pressed {
+    background-color: #56d4dd;
 }
 
 QScrollBar::add-line:horizontal,
 QScrollBar::sub-line:horizontal {
     width: 0px;
+}
+
+QScrollBar::add-page:horizontal,
+QScrollBar::sub-page:horizontal {
+    background: none;
 }
 
 /* ===== Status Bar ===== */
@@ -457,11 +505,6 @@ QMenu::separator {
     margin: 4px 8px;
 }
 
-QDialog {
-    background-color: #141923;
-    color: #e5e7eb;
-}
-
 QPlainTextEdit {
     background-color: #10151e;
     color: #cbd5e1;
@@ -470,4 +513,10 @@ QPlainTextEdit {
     padding: 8px;
     font-family: "Consolas", "Cascadia Mono", monospace;
     font-size: 12px;
+}
+
+QDialog,
+QMessageBox {
+    background-color: #141923;
+    color: #e5e7eb;
 }
