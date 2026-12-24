@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 
 import html
 import re
@@ -2593,7 +2594,7 @@ class StardewTrackerMainWindow(QMainWindow):
                 saves.insert(0, initial_save)
             target = initial_save
         else:
-            _ls = Path(__file__).resolve().parent.parent / "data" / "last_save.txt"
+            _ls = (Path(os.environ.get("APPDATA", Path.home())) / "StardewTracker" / "last_save.txt")
             _saved = Path(_ls.read_text(encoding="utf-8").strip()) if _ls.is_file() else None
             if _saved is not None and _saved.is_file():
                 if all(p.resolve() != _saved.resolve() for p in saves):
@@ -2695,7 +2696,7 @@ class StardewTrackerMainWindow(QMainWindow):
         )
 
         if self._tray_icon is not None:
-            self._tray_icon.setToolTip("Stardew Tracker Tool")
+            self._tray_icon.setToolTip("Stardew Tracker Tool v0.1.0-beta")
         if self._tray_status_action is not None:
             self._tray_status_action.setText(loading_label)
 
@@ -2790,7 +2791,7 @@ class StardewTrackerMainWindow(QMainWindow):
         sp = self.save_combo.itemData(index)
         if isinstance(sp, Path):
             if self._save_path is None or sp.resolve() != self._save_path.resolve():
-                _ls = Path(__file__).resolve().parent.parent / "data" / "last_save.txt"
+                _ls = (Path(os.environ.get("APPDATA", Path.home())) / "StardewTracker" / "last_save.txt")
                 _ls.parent.mkdir(parents=True, exist_ok=True)
                 _ls.write_text(str(sp.resolve()), encoding="utf-8")
                 self._switch_save(sp)
@@ -2829,7 +2830,7 @@ class StardewTrackerMainWindow(QMainWindow):
             existing.insert(0, new_path)
 
         self._populate_save_combo(existing, new_path)
-        _ls = Path(__file__).resolve().parent.parent / "data" / "last_save.txt"
+        _ls = (Path(os.environ.get("APPDATA", Path.home())) / "StardewTracker" / "last_save.txt")
         _ls.parent.mkdir(parents=True, exist_ok=True)
         _ls.write_text(str(new_path.resolve()), encoding="utf-8")
         self._switch_save(new_path)
@@ -3016,7 +3017,7 @@ class StardewTrackerMainWindow(QMainWindow):
         old_report: Optional[SaveReport] = None,
     ) -> None:
         season_title = report.season.title()
-        self.setWindowTitle(f"Stardew Tracker Tool — {report.farm_label}")
+        self.setWindowTitle(f"Stardew Tracker Tool v0.1.0-beta — {report.farm_label}")
         self.farm_title_lbl.setText(
             f"{report.farm_label}  ({report.player_name})  •  v{report.version}"
         )
