@@ -96,7 +96,6 @@ ROLE_SNAPSHOT_ID = Qt.ItemDataRole.UserRole + 5
 
 STYLES_PATH = Path(__file__).resolve().parent / "styles.qss"
 
-# Palette matching styles.qss
 COLOR_WHITE = QColor("#f1f5f9")
 COLOR_SUBTLE = QColor("#cbd5e1")
 COLOR_DIM = QColor("#8b95a5")
@@ -304,6 +303,11 @@ def _format_history_period_html(
     )
 
 def _create_app_icon() -> QIcon:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    for rel in ("ui/app_icon.ico", "ui/app_icon.png"):
+        icon_file = base / rel
+        if icon_file.is_file():
+            return QIcon(str(icon_file))
     """Build a crisp sprout badge icon in code so no external .ico is needed."""
     pixmap = QPixmap(64, 64)
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -748,8 +752,6 @@ class _NoChainTableWidget(QTableWidget):
             wants_v = has_v
             wants_h = has_h
 
-        # If QScrollBar already handled & ignored the event at its boundary,
-        # don't forward it back into the scrollbar—just stop propagation.
         if (vbar.underMouse() and can_vscroll and wants_v) or (
             hbar.underMouse() and can_hscroll and wants_h
         ):
@@ -804,8 +806,8 @@ class _KpiCard(QFrame):
 
 
 class _ReportSignals(QObject):
-    loaded = Signal(int, int, object, bool, object)  # gen, seq, report, auto_reloaded, old_report
-    failed = Signal(int, int, str, str, bool)  # gen, seq, title, err_msg, auto_reloaded
+    loaded = Signal(int, int, object, bool, object)
+    failed = Signal(int, int, str, str, bool)
 
 
 class _ChevronComboBox(QComboBox):
@@ -962,7 +964,6 @@ class StardewTrackerMainWindow(QMainWindow):
         self._init_saves(initial_save)
         self.tabs.setFocus()
 
-    # ===== UI Construction =====
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -1519,7 +1520,6 @@ class StardewTrackerMainWindow(QMainWindow):
 
         latest_id = self._history_snapshots[-1].id if self._history_snapshots else None
 
-        # Newest matching day on top by default
         for row_idx, snap in enumerate(reversed(filtered)):
             prev_snap = self._history_prev_map[snap.id]
             diff = compute_snapshot_diff(prev_snap, snap)
@@ -1957,7 +1957,6 @@ class StardewTrackerMainWindow(QMainWindow):
             cb_a.addItem(sn.date_label, sn.id)
             cb_b.addItem(sn.date_label, sn.id)
 
-        # Default: Day A = older, Day B = newer (selected or latest)
         sel_id = self._history_selected_snap.id if self._history_selected_snap is not None else snaps[-1].id
         idx_b = cb_b.findData(sel_id)
         if idx_b <= 0:
@@ -2026,7 +2025,6 @@ class StardewTrackerMainWindow(QMainWindow):
             water_d = water_b - water_a
             fert_d_pct = b.fert_pct - a.fert_pct
 
-            # Smart headline
             bits = []
             if earned_d > 0:
                 bits.append(f"earned <b style='color:#3ddc84'>+{earned_d:,}g</b>")
@@ -2048,7 +2046,6 @@ class StardewTrackerMainWindow(QMainWindow):
             )
 
             rows = []
-            # Financial & value (always shown if either day has data)
             if a.money or b.money:
                 rows.append(("Money", f"{a.money:,}g", f"{b.money:,}g", f"{money_d:+,}g", money_d, COLOR_GREEN if money_d > 0 else COLOR_YELLOW))
             if a.total_money_earned or b.total_money_earned:
@@ -2056,7 +2053,6 @@ class StardewTrackerMainWindow(QMainWindow):
             if a.crop_ev or b.crop_ev:
                 rows.append(("Crop Value (EV)", f"{a.crop_ev:,.0f}g", f"{b.crop_ev:,.0f}g", f"{ev_d:+,.0f}g", ev_d, COLOR_GREEN if ev_d > 0 else COLOR_YELLOW))
 
-            # Core farm state
             rows.append(("Living Crops", str(a.living_count), str(b.living_count), f"{diff.living_delta:+d}", diff.living_delta, COLOR_GREEN if diff.living_delta > 0 else COLOR_YELLOW))
             rows.append(("Ready Now", str(a.ready_count), str(b.ready_count), f"{diff.ready_delta:+d}", diff.ready_delta, COLOR_GREEN if diff.ready_delta > 0 else COLOR_DIM))
             if a.living_count or b.living_count:
@@ -2067,7 +2063,6 @@ class StardewTrackerMainWindow(QMainWindow):
             if lvl_d != 0:
                 rows.append(("Farming Level", str(a.farming_level), str(b.farming_level), f"{lvl_d:+d}", lvl_d, COLOR_GREEN if lvl_d > 0 else COLOR_DIM))
 
-            # Machines delta (only changed ones)
             m_keys = sorted(set((a.machines or {}).keys()) | set((b.machines or {}).keys()))
             for mk in m_keys:
                 va_m = (a.machines or {}).get(mk, 0)
@@ -2075,7 +2070,6 @@ class StardewTrackerMainWindow(QMainWindow):
                 if vb_m != va_m:
                     rows.append((f"Machine: {mk}", str(va_m), str(vb_m), f"{vb_m - va_m:+d}", vb_m - va_m, COLOR_CYAN))
 
-            # Crop deltas
             for name, d in diff.crop_deltas:
                 cnt_a = sum(v for (_loc, _cn), v in a.living_by_crop.items() if (_cn if _loc == "Farm" else f"{_loc} • {_cn}") == name)
                 cnt_b = sum(v for (_loc, _cn), v in b.living_by_crop.items() if (_cn if _loc == "Farm" else f"{_loc} • {_cn}") == name)
@@ -2317,7 +2311,6 @@ class StardewTrackerMainWindow(QMainWindow):
         else:
             self.an_machines_lbl.setText("<span style='color:#8b95a5'>No Keg / Preserves Jar / Dehydrator / Cask detected.</span>")
 
-        # جدول الربحية
         self.an_profit_table.setRowCount(len(summary.rows))
         for r_idx, row in enumerate(summary.rows):
             qp = row.avg_probs
@@ -2440,7 +2433,6 @@ class StardewTrackerMainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self._on_browse_clicked)
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self._quit_app)
 
-    # ===== System Tray =====
 
     def _setup_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -2535,7 +2527,6 @@ class StardewTrackerMainWindow(QMainWindow):
             x = cursor_pos.x()
             x = max(avail.left() + 6, min(x, avail.right() - menu_size.width() - 6))
             if avail.bottom() < geom.bottom():
-                # Anchor cleanly above bottom taskbar so closing ^ overflow leaves no floating gap
                 y = avail.bottom() - menu_size.height() - 6
             else:
                 y = max(
@@ -2593,7 +2584,6 @@ class StardewTrackerMainWindow(QMainWindow):
         if app is not None:
             app.quit()
 
-    # ===== Save Selection & Watcher Management =====
 
     def _init_saves(self, initial_save: Optional[Path]) -> None:
         saves = find_save_files()
@@ -2705,7 +2695,7 @@ class StardewTrackerMainWindow(QMainWindow):
         )
 
         if self._tray_icon is not None:
-            self._tray_icon.setToolTip("Stardew Crop Tracker")
+            self._tray_icon.setToolTip("Stardew Tracker Tool")
         if self._tray_status_action is not None:
             self._tray_status_action.setText(loading_label)
 
@@ -2792,7 +2782,6 @@ class StardewTrackerMainWindow(QMainWindow):
         except RuntimeError:
             pass
 
-    # ===== Slots =====
 
     @Slot(int)
     def _on_save_combo_changed(self, index: int) -> None:
@@ -2909,7 +2898,6 @@ class StardewTrackerMainWindow(QMainWindow):
             table.horizontalHeader().setSortIndicator(col, Qt.SortOrder.DescendingOrder)
             table.sortItems(col, Qt.SortOrder.DescendingOrder)
         else:
-            # 3rd click: reset back to default natural order
             self._sort_state[key] = (-1, Qt.SortOrder.AscendingOrder)
             table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
             self._rerender_table_for_key(key)
@@ -2925,7 +2913,6 @@ class StardewTrackerMainWindow(QMainWindow):
             self.farm_tree.header().setSortIndicator(col, Qt.SortOrder.DescendingOrder)
             self.farm_tree.sortItems(col, Qt.SortOrder.DescendingOrder)
         else:
-            # 3rd click: reset back to default natural order
             self._sort_state["farm"] = (-1, Qt.SortOrder.AscendingOrder)
             self.farm_tree.header().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
             self._render_farm_table()
@@ -3021,7 +3008,6 @@ class StardewTrackerMainWindow(QMainWindow):
             self.live_badge.setProperty("state", state)
             _repolish(self.live_badge)
 
-    # ===== Data Rendering =====
 
     def _apply_report(
         self,
@@ -3030,7 +3016,7 @@ class StardewTrackerMainWindow(QMainWindow):
         old_report: Optional[SaveReport] = None,
     ) -> None:
         season_title = report.season.title()
-        self.setWindowTitle(f"Stardew Crop Tracker — {report.farm_label}")
+        self.setWindowTitle(f"Stardew Tracker Tool — {report.farm_label}")
         self.farm_title_lbl.setText(
             f"{report.farm_label}  ({report.player_name})  •  v{report.version}"
         )
@@ -3341,7 +3327,6 @@ class StardewTrackerMainWindow(QMainWindow):
         for g in filtered:
             by_crop[(g.location_label, g.crop_name)].append(g)
 
-        # Natural order: crops with earliest living harvest first, then dead-only crops
         def crop_order(key: Tuple[str, str]) -> Tuple[int, int, str, str]:
             loc_label, cname = key
             batches = by_crop[key]
@@ -3527,7 +3512,6 @@ class StardewTrackerMainWindow(QMainWindow):
         else:
             tree.header().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
 
-    # ===== Cleanup =====
 
     def _cleanup(self) -> None:
         if self._cleaned_up:

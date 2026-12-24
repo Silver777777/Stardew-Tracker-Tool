@@ -100,7 +100,7 @@ class CropRecord:
     is_forage: bool
     crop_name: str
     valid_seasons: Tuple[str, ...]
-    days_left: Optional[int]  # None if dead
+    days_left: Optional[int]
     total_days: int
     regrow_days: int
     dead: bool
@@ -465,7 +465,6 @@ def parse_crop_record(
         ]
         current_phase = parse_int(crop_elem, "currentPhase", 0)
         day_of_phase = parse_int(crop_elem, "dayOfCurrentPhase", 0)
-        # Stardew XML stores "fullGrown" (without "y")
         full_grown = parse_bool(crop_elem, "fullGrown")
 
         if not phase_days:

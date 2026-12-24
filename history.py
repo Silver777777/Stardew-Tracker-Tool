@@ -486,7 +486,6 @@ class HistoryStore:
             return None
 
         save_key = self.save_key_for_path(report.save_path)
-        # Keep non-forage living crops + dead crops so totals match SaveReport KPIs
         crop_records = [r for r in report.records if r.dead or not r.is_forage]
         groups = group_crops(
             crop_records,

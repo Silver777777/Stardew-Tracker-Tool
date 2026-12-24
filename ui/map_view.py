@@ -126,7 +126,6 @@ class _FarmGridCanvas(QWidget):
         else:
             crop_min_x, crop_max_x, crop_min_y, crop_max_y = 0, 10, 0, 10
 
-        # Keep objects near the crop area so distant chests don't zoom the map way out
         pad_obj = 3
         self._objects = {}
         for ox, oy, kind, name in map_objects:
@@ -176,7 +175,6 @@ class _FarmGridCanvas(QWidget):
         cs = self._cell_size
         ox, oy = self._pan.x(), self._pan.y()
 
-        # Subtle background grid
         grid_pen = QPen(QColor("#1c2430"))
         grid_pen.setWidth(1)
         painter.setPen(grid_pen)
@@ -189,7 +187,6 @@ class _FarmGridCanvas(QWidget):
 
         inset = 1.0 if cs >= 7 else 0.3
 
-        # Landmark objects (Sprinkler / Scarecrow / Chest)
         if self._show_objects:
             font = QFont(painter.font())
             font.setBold(True)
@@ -209,7 +206,6 @@ class _FarmGridCanvas(QWidget):
                     painter.setPen(QColor("#ffffff"))
                     painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, code)
 
-        # Crop tiles
         for (tx, ty), rec in self._tile_map.items():
             px = ox + (tx - self._min_x) * cs + inset
             py = oy + (ty - self._min_y) * cs + inset
@@ -223,7 +219,6 @@ class _FarmGridCanvas(QWidget):
                 painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(rect, min(3.0, cs * 0.18), min(3.0, cs * 0.18))
 
-        # Outline highlight tiles even if empty
         for tx, ty in self._highlight:
             if (tx, ty) not in self._tile_map:
                 px = ox + (tx - self._min_x) * cs + inset
@@ -233,7 +228,6 @@ class _FarmGridCanvas(QWidget):
                 painter.setPen(QPen(QColor("#38bdf8"), 2.0))
                 painter.drawRoundedRect(rect, 2.0, 2.0)
 
-        # Hover outline
         if self._hovered is not None:
             hx, hy = self._hovered
             if self._min_x <= hx <= self._max_x and self._min_y <= hy <= self._max_y:

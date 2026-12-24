@@ -114,7 +114,6 @@ def test_cellar_casks_gated_by_house_upgrade_level(tmp_path: Path):
     save_high = tmp_path / "High_123"
     save_high.write_text(_make_save_xml(house_level=3), encoding="utf-8")
     rep_high = parse_save(save_high)
-    # Only Cellar (1 cask), Cellar2 must be ignored
     assert rep_high.artisan_machines.get("Cask", 0) == 1
 
 def test_real_save_smoke_if_present():

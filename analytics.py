@@ -353,7 +353,6 @@ def analyze_report(report: SaveReport, opts: Optional[AnalyticsOptions] = None) 
             p_g += probs.gold
             p_i += probs.iridium
 
-            # Stardew Crop.cs: الحبة الأولى تأخذ احتمالات الجودة، والإضافيات دائماً Normal
             first_ev = (
                 probs.normal * raw_unit_price(base, "normal", apply_tiller)
                 + probs.silver * raw_unit_price(base, "silver", apply_tiller)
@@ -502,8 +501,6 @@ def analyze_report(report: SaveReport, opts: Optional[AnalyticsOptions] = None) 
     )
 
 
-# ===== RNG Score & Realized vs Expected =====
-
 @dataclass(frozen=True)
 class HarvestRngResult:
     crop_name: str
@@ -514,7 +511,7 @@ class HarvestRngResult:
     value_delta_pct: float
     std_dev: float
     z_score: float
-    rng_score: float  # 0..100 حيث 50 = متوسط متوقع تماماً
+    rng_score: float
     verdict: str
 
 
