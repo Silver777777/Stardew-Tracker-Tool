@@ -13,3 +13,5 @@ data/*.db-shm
 build/
 dist/
 *.spec
+
+data/last_save.txt
