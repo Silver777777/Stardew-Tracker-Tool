@@ -4,7 +4,8 @@ QWidget#root-widget,
 QWidget#summary-content,
 QWidget#farm-tab,
 QWidget#other-tab,
-QWidget#history-tab {
+QWidget#history-tab, 
+QWidget#analytics-tab{
     background-color: #141923;
     color: #e5e7eb;
     font-family: "Segoe UI", "Inter", sans-serif;
@@ -519,4 +520,24 @@ QDialog,
 QMessageBox {
     background-color: #141923;
     color: #e5e7eb;
+}
+
+/* Clear checkbox states */
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 3px;
+    border: 1px solid #4a5568;
+    background-color: #161b22;
+}
+QCheckBox::indicator:hover {
+    border-color: #63b3ed;
+}
+QCheckBox::indicator:checked {
+    background-color: #2563eb;
+    border-color: #3b82f6;
+}
+
+QCheckBox::indicator:checked {
+    image: url(C:/Users/Mohammed__Essa/Documents/work/stardew-tracker/ui/check.png);
 }

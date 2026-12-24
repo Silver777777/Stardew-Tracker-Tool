@@ -5,7 +5,7 @@ import os
 import re
 import time
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -145,6 +145,30 @@ class SaveReport:
     parse_ms: float
     records: List[CropRecord]
     empty_fertilized_tiles: Dict[str, Counter[str]]
+    farming_level: int = 0
+    foraging_level: int = 0
+    professions: Tuple[int, ...] = ()
+    daily_luck: float = 0.0
+    money: int = 0
+    total_money_earned: int = 0
+    artisan_machines: Dict[str, int] = field(default_factory=dict)
+    map_objects: Dict[str, List[Tuple[int, int, str, str]]] = field(default_factory=dict)
+
+    @property
+    def has_tiller(self) -> bool:
+        return 1 in self.professions
+
+    @property
+    def has_artisan(self) -> bool:
+        return 4 in self.professions
+
+    @property
+    def has_agriculturist(self) -> bool:
+        return 5 in self.professions
+
+    @property
+    def has_botanist(self) -> bool:
+        return 16 in self.professions
 
     @property
     def farm_label(self) -> str:
@@ -413,24 +437,7 @@ def parse_crop_record(
     regrow_days = parse_int(crop_elem, "regrowAfterHarvest", -1)
 
     if is_forage:
-        wf = clean_id(crop_elem.findtext("whichForageCrop"))
-        crop_name = db.forage_crops.get(wf, f"Wild Forage ({wf or '?'})")
-        return CropRecord(
-            location=location_name,
-            is_pot=is_pot,
-            is_forage=True,
-            crop_name=crop_name,
-            valid_seasons=SEASONS,
-            days_left=0,
-            total_days=1,
-            regrow_days=-1,
-            dead=dead,
-            watered=watered,
-            fertilizer_name=fert_name,
-            x=x,
-            y=y,
-            is_outdoors=is_outdoors,
-        )
+        return None
 
     raw_harvest = clean_id(crop_elem.findtext("indexOfHarvest"))
     raw_seed = clean_id(crop_elem.findtext("netSeedIndex") or crop_elem.findtext("seedIndex"))
@@ -517,6 +524,7 @@ def parse_save(save_path: Path) -> SaveReport:
 
     records: List[CropRecord] = []
     empty_fertilized_tiles: Dict[str, Counter[str]] = defaultdict(Counter)
+    map_objects: Dict[str, List[Tuple[int, int, str, str]]] = defaultdict(list)
     xsi_type_attr = f"{{{XSI_NS}}}type"
 
     for loc_name, loc_elem, is_outdoors in iter_locations(root):
@@ -543,7 +551,21 @@ def parse_save(save_path: Path) -> SaveReport:
 
         for item in loc_elem.findall("./objects/item"):
             pot = item.find("./value/Object")
-            if pot is None or pot.get(xsi_type_attr) != "IndoorPot":
+            if pot is None:
+                continue
+            obj_name = (pot.findtext("name") or "").strip()
+            obj_low = obj_name.lower()
+            obj_type = pot.get(xsi_type_attr) or ""
+            if "sprinkler" in obj_low:
+                otx, oty = parse_tile_coords(item)
+                map_objects[loc_name].append((otx, oty, "sprinkler", obj_name or "Sprinkler"))
+            elif "scarecrow" in obj_low or "rarecrow" in obj_low:
+                otx, oty = parse_tile_coords(item)
+                map_objects[loc_name].append((otx, oty, "scarecrow", obj_name or "Scarecrow"))
+            elif obj_type == "Chest" or "chest" in obj_low:
+                otx, oty = parse_tile_coords(item)
+                map_objects[loc_name].append((otx, oty, "chest", obj_name or "Chest"))
+            if obj_type != "IndoorPot":
                 continue
             hd = pot.find("./hoeDirt")
             if hd is None:
@@ -568,8 +590,54 @@ def parse_save(save_path: Path) -> SaveReport:
                 fert = parse_fertilizer(hd, db)
                 if fert:
                     empty_fertilized_tiles[f"{loc_name} (Garden Pots)"][fert] += 1
-
+            
     parse_ms = (time.perf_counter() - t0) * 1000.0
+    def _safe_int(text: Optional[str], default: int = 0) -> int:
+        try:
+            return int(text) if text is not None and text.strip() != "" else default
+        except ValueError:
+            return default
+
+    def _safe_float(text: Optional[str], default: float = 0.0) -> float:
+        try:
+            return float(text) if text is not None and text.strip() != "" else default
+        except ValueError:
+            return default
+
+    farming_level = _safe_int(root.findtext("./player/farmingLevel"), 0)
+    foraging_level = _safe_int(root.findtext("./player/foragingLevel"), 0)
+    professions = tuple(
+        _safe_int(el.text)
+        for el in root.findall("./player/professions/int")
+        if el.text is not None and el.text.strip().isdigit()
+    )
+    luck_text = root.findtext("dailyLuck")
+    if luck_text is None:
+        luck_text = root.findtext("sharedDailyLuck")
+    daily_luck = _safe_float(luck_text, 0.0)
+    money = _safe_int(root.findtext("./player/money"), 0)
+    total_money_earned = _safe_int(root.findtext("./player/totalMoneyEarned"), 0)
+
+    tracked_machines = {"Keg", "Preserves Jar", "Dehydrator", "Cask"}
+    machine_counts: Counter[str] = Counter()
+    house_level = _safe_int(root.findtext("./player/houseUpgradeLevel"), 0)
+    for loc in root.findall("./locations/GameLocation"):
+        loc_nm = loc.findtext("name") or ""
+        if loc_nm.startswith("Cellar"):
+            if loc_nm != "Cellar" or house_level < 3:
+                continue
+        for obj in loc.findall("./objects/item/value/Object"):
+            nm = obj.findtext("name")
+            if nm in tracked_machines:
+                machine_counts[nm] += 1
+        for bld in loc.findall("./buildings/Building"):
+            indoors = bld.find("indoors")
+            if indoors is None:
+                continue
+            for obj in indoors.findall("./objects/item/value/Object"):
+                nm = obj.findtext("name")
+                if nm in tracked_machines:
+                    machine_counts[nm] += 1
     return SaveReport(
         save_path=save_path,
         farm_name=farm_name,
@@ -582,6 +650,14 @@ def parse_save(save_path: Path) -> SaveReport:
         parse_ms=parse_ms,
         records=records,
         empty_fertilized_tiles=empty_fertilized_tiles,
+        farming_level=farming_level,
+        foraging_level=foraging_level, 
+        professions=professions, 
+        daily_luck=daily_luck, 
+        money=money, 
+        total_money_earned=total_money_earned, 
+        artisan_machines=dict(machine_counts),
+        map_objects=dict(map_objects),
     )
 
 

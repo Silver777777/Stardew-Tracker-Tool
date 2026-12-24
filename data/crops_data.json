@@ -416,5 +416,670 @@
     "forage_crops": {
         "1": "Spring Onion (Forage)",
         "2": "Ginger (Forage)"
+    },
+    "fertilizer_costs": {
+        "368": {
+            "cost": 100,
+            "note": "Pierre"
+        },
+        "369": {
+            "cost": 150,
+            "note": "Pierre"
+        },
+        "919": {
+            "cost": 0,
+            "note": "Qi Gem / Crafted"
+        },
+        "370": {
+            "cost": 100,
+            "note": "Pierre"
+        },
+        "371": {
+            "cost": 150,
+            "note": "Pierre"
+        },
+        "920": {
+            "cost": 0,
+            "note": "Island Trader / Crafted"
+        },
+        "465": {
+            "cost": 100,
+            "note": "Pierre"
+        },
+        "466": {
+            "cost": 80,
+            "note": "Oasis Thu (150g Pierre)"
+        },
+        "918": {
+            "cost": 0,
+            "note": "Crafted"
+        }
+    },
+    "crop_economics": {
+        "597": {
+            "seed": 30,
+            "base": 50,
+            "cat": "flower",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": false,
+            "jar": false,
+            "dehydrator": false
+        },
+        "Carrot": {
+            "seed": 0,
+            "base": 35,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "190": {
+            "seed": 80,
+            "base": 175,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "433": {
+            "seed": 0,
+            "base": 15,
+            "cat": "seed",
+            "avg_yield": 4.0,
+            "tiller": false,
+            "keg": true,
+            "keg_inputs": 5,
+            "keg_price": 150,
+            "keg_name": "Coffee",
+            "keg_artisan": false,
+            "jar": false,
+            "dehydrator": false
+        },
+        "248": {
+            "seed": 40,
+            "base": 60,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "188": {
+            "seed": 60,
+            "base": 40,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "250": {
+            "seed": 70,
+            "base": 110,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "24": {
+            "seed": 20,
+            "base": 35,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "192": {
+            "seed": 50,
+            "base": 80,
+            "cat": "vegetable",
+            "avg_yield": 1.25,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "252": {
+            "seed": 100,
+            "base": 220,
+            "cat": "fruit",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "400": {
+            "seed": 100,
+            "base": 120,
+            "cat": "fruit",
+            "avg_yield": 1.02,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "591": {
+            "seed": 20,
+            "base": 30,
+            "cat": "flower",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": false,
+            "jar": false,
+            "dehydrator": false
+        },
+        "271": {
+            "seed": 40,
+            "base": 30,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "258": {
+            "seed": 80,
+            "base": 50,
+            "cat": "fruit",
+            "avg_yield": 3.02,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "270": {
+            "seed": 150,
+            "base": 50,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "304": {
+            "seed": 60,
+            "base": 25,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "keg_price": 300,
+            "keg_name": "Pale Ale",
+            "jar": true,
+            "dehydrator": false
+        },
+        "260": {
+            "seed": 40,
+            "base": 40,
+            "cat": "fruit",
+            "avg_yield": 1.03,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "254": {
+            "seed": 80,
+            "base": 250,
+            "cat": "fruit",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "376": {
+            "seed": 100,
+            "base": 140,
+            "cat": "flower",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": false,
+            "jar": false,
+            "dehydrator": false
+        },
+        "264": {
+            "seed": 40,
+            "base": 90,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "266": {
+            "seed": 100,
+            "base": 260,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "268": {
+            "seed": 400,
+            "base": 750,
+            "cat": "fruit",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "593": {
+            "seed": 50,
+            "base": 90,
+            "cat": "flower",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": false,
+            "jar": false,
+            "dehydrator": false
+        },
+        "SummerSquash": {
+            "seed": 0,
+            "base": 45,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "421": {
+            "seed": 200,
+            "base": 80,
+            "cat": "flower",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": false,
+            "jar": false,
+            "dehydrator": false
+        },
+        "256": {
+            "seed": 50,
+            "base": 60,
+            "cat": "vegetable",
+            "avg_yield": 1.05,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "262": {
+            "seed": 10,
+            "base": 25,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "keg_price": 200,
+            "keg_name": "Beer",
+            "jar": true,
+            "dehydrator": false
+        },
+        "300": {
+            "seed": 70,
+            "base": 150,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "274": {
+            "seed": 30,
+            "base": 160,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "284": {
+            "seed": 20,
+            "base": 100,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "278": {
+            "seed": 50,
+            "base": 80,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "Broccoli": {
+            "seed": 0,
+            "base": 70,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "282": {
+            "seed": 240,
+            "base": 75,
+            "cat": "fruit",
+            "avg_yield": 2.11,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "272": {
+            "seed": 20,
+            "base": 60,
+            "cat": "vegetable",
+            "avg_yield": 1.002,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "595": {
+            "seed": 200,
+            "base": 290,
+            "cat": "flower",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": false,
+            "jar": false,
+            "dehydrator": false
+        },
+        "398": {
+            "seed": 60,
+            "base": 80,
+            "cat": "fruit",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true,
+            "dehydrator_inputs": 5,
+            "dehydrator_price": 600,
+            "dehydrator_name": "Raisins"
+        },
+        "276": {
+            "seed": 100,
+            "base": 320,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "280": {
+            "seed": 60,
+            "base": 160,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "Powdermelon": {
+            "seed": 0,
+            "base": 60,
+            "cat": "fruit",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "454": {
+            "seed": 0,
+            "base": 550,
+            "cat": "fruit",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "90": {
+            "seed": 150,
+            "base": 75,
+            "cat": "fruit",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "771": {
+            "seed": 0,
+            "base": 1,
+            "cat": "misc",
+            "avg_yield": 4.0,
+            "tiller": false,
+            "keg": false,
+            "jar": false,
+            "dehydrator": false
+        },
+        "832": {
+            "seed": 0,
+            "base": 300,
+            "cat": "fruit",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "889": {
+            "seed": 0,
+            "base": 1,
+            "cat": "fruit",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "417": {
+            "seed": 1000,
+            "base": 3000,
+            "cat": "misc",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": false,
+            "jar": false,
+            "dehydrator": false
+        },
+        "830": {
+            "seed": 0,
+            "base": 100,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "815": {
+            "seed": 0,
+            "base": 50,
+            "cat": "vegetable",
+            "avg_yield": 1.0,
+            "tiller": true,
+            "keg": true,
+            "keg_price": 100,
+            "keg_name": "Green Tea",
+            "jar": true,
+            "jar_price": 150,
+            "jar_name": "Pickled Tea Leaves",
+            "dehydrator": false
+        },
+        "16": {
+            "seed": 0,
+            "base": 50,
+            "cat": "forage_veg",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "18": {
+            "seed": 0,
+            "base": 30,
+            "cat": "forage",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": false,
+            "jar": false,
+            "dehydrator": false
+        },
+        "20": {
+            "seed": 0,
+            "base": 60,
+            "cat": "forage_veg",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "22": {
+            "seed": 0,
+            "base": 40,
+            "cat": "forage_veg",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "396": {
+            "seed": 0,
+            "base": 80,
+            "cat": "forage_fruit",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "402": {
+            "seed": 0,
+            "base": 50,
+            "cat": "forage",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": false,
+            "jar": false,
+            "dehydrator": false
+        },
+        "404": {
+            "seed": 0,
+            "base": 40,
+            "cat": "forage_mushroom",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": false,
+            "jar": true,
+            "dehydrator": true
+        },
+        "406": {
+            "seed": 0,
+            "base": 80,
+            "cat": "forage_fruit",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "408": {
+            "seed": 0,
+            "base": 90,
+            "cat": "forage",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": false,
+            "jar": false,
+            "dehydrator": false
+        },
+        "410": {
+            "seed": 0,
+            "base": 20,
+            "cat": "forage_fruit",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "412": {
+            "seed": 0,
+            "base": 70,
+            "cat": "forage_veg",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "414": {
+            "seed": 0,
+            "base": 150,
+            "cat": "forage_fruit",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": true,
+            "jar": true,
+            "dehydrator": true
+        },
+        "416": {
+            "seed": 0,
+            "base": 100,
+            "cat": "forage_veg",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": true,
+            "jar": true,
+            "dehydrator": false
+        },
+        "418": {
+            "seed": 0,
+            "base": 60,
+            "cat": "forage",
+            "avg_yield": 1.0,
+            "tiller": false,
+            "keg": false,
+            "jar": false,
+            "dehydrator": false
+        }
     }
 }

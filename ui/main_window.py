@@ -9,6 +9,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from analytics import (
+    AnalyticsOptions,
+    FarmAnalyticsSummary,
+    analyze_report,
+    evaluate_harvest_rng,
+    load_economics,
+)
 from PySide6.QtCore import QObject, QPoint, QRect, QRectF, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QAction,
@@ -56,6 +63,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
     QMessageBox,
+    QSpinBox,
+    QCheckBox,
 )
 
 from history import (
@@ -627,6 +636,9 @@ class _ChevronComboBox(QComboBox):
         painter.end()
 
 
+from ui.map_view import FarmMapDialog
+
+
 class _TilesDialog(QDialog):
     def __init__(
         self,
@@ -720,6 +732,8 @@ class StardewTrackerMainWindow(QMainWindow):
             "farm": (-1, Qt.SortOrder.AscendingOrder),
             "history": (-1, Qt.SortOrder.AscendingOrder),
             "history_crops": (-1, Qt.SortOrder.AscendingOrder),
+            "analytics": (-1, Qt.SortOrder.AscendingOrder),
+            "forecast": (-1, Qt.SortOrder.AscendingOrder),
         }
 
         self._history = HistoryStore()
@@ -764,13 +778,14 @@ class StardewTrackerMainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_summary_tab(), "Summary  (Ctrl+1)")
         self.tabs.addTab(self._build_farm_tab(), "Crops  (Ctrl+2)")
-        self.tabs.addTab(self._build_history_tab(), "History  (Ctrl+3)")
+        self.tabs.addTab(self._build_analytics_tab(), "Profit && Analytics  (Ctrl+3)")
+        self.tabs.addTab(self._build_history_tab(), "History  (Ctrl+4)")
         main_layout.addWidget(self.tabs, stretch=1)
 
         status = QStatusBar()
         self.setStatusBar(status)
         self._shortcuts_hint = QLabel(
-            "Ctrl+1/2/3 Tabs  •  F5 / Ctrl+R Refresh  •  Ctrl+O Browse  •  X Hide to Tray  •  Ctrl+Q Quit"
+            "Ctrl+1/2/3/4 Tabs  •  F5 / Ctrl+R Refresh  •  Ctrl+O Browse  •  X Hide to Tray  •  Ctrl+Q Quit"
         )
         self._shortcuts_hint.setStyleSheet("color: #6b7280; padding-right: 6px;")
         status.addPermanentWidget(self._shortcuts_hint)
@@ -1066,6 +1081,12 @@ class StardewTrackerMainWindow(QMainWindow):
         self._export_crops_action.triggered.connect(self._export_history_crops_csv)
         self.history_export_btn.setMenu(export_menu)
         controls.addWidget(self.history_export_btn)
+
+        self.history_compare_btn = QPushButton("Compare Days...")
+        self.history_compare_btn.setToolTip("Compare any two recorded days (Day A vs Day B)")
+        self.history_compare_btn.setEnabled(False)
+        self.history_compare_btn.clicked.connect(self._open_compare_days_dialog)
+        controls.addWidget(self.history_compare_btn)
 
         controls.addStretch(1)
 
@@ -1634,6 +1655,8 @@ class StardewTrackerMainWindow(QMainWindow):
             "Selected Day Crops (Filtered)..." if crop_filtered else "Selected Day Crops..."
         )
         self.history_export_btn.setEnabled(has_days or has_crops)
+        if hasattr(self, "history_compare_btn"):
+            self.history_compare_btn.setEnabled(len(self._history_snapshots) >= 2)
 
     def _on_history_context_menu(self, pos: QPoint) -> None:
         item = self.history_table.itemAt(pos)
@@ -1710,6 +1733,170 @@ class StardewTrackerMainWindow(QMainWindow):
             )
         self.statusBar().showMessage(f"Deleted snapshot: {snap.date_label}", 4000)
 
+    def _open_compare_days_dialog(self) -> None:
+        snaps = sorted(self._history_snapshots, key=lambda s: s.sort_key)
+        if len(snaps) < 2:
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Compare Two Days")
+        dlg.resize(680, 480)
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        pick_row = QHBoxLayout()
+        pick_row.setSpacing(8)
+        cb_a = _ChevronComboBox()
+        cb_b = _ChevronComboBox()
+        for sn in snaps:
+            cb_a.addItem(sn.date_label, sn.id)
+            cb_b.addItem(sn.date_label, sn.id)
+
+        # Default: Day A = older, Day B = newer (selected or latest)
+        sel_id = self._history_selected_snap.id if self._history_selected_snap is not None else snaps[-1].id
+        idx_b = cb_b.findData(sel_id)
+        if idx_b <= 0:
+            idx_b = len(snaps) - 1
+        idx_a = max(0, idx_b - 1)
+        cb_a.setCurrentIndex(idx_a)
+        cb_b.setCurrentIndex(idx_b)
+
+        swap_btn = QPushButton("⇄")
+        swap_btn.setFixedWidth(36)
+        swap_btn.setToolTip("Swap Day A and Day B")
+
+        pick_row.addWidget(QLabel("Day A:"))
+        pick_row.addWidget(cb_a, 1)
+        pick_row.addWidget(swap_btn)
+        pick_row.addWidget(QLabel("Day B:"))
+        pick_row.addWidget(cb_b, 1)
+        layout.addLayout(pick_row)
+
+        summ_box = QFrame()
+        summ_box.setObjectName("info-box")
+        summ_l = QVBoxLayout(summ_box)
+        summ_l.setContentsMargins(12, 9, 12, 9)
+        summ_lbl = QLabel("")
+        summ_lbl.setTextFormat(Qt.TextFormat.RichText)
+        summ_lbl.setWordWrap(True)
+        summ_l.addWidget(summ_lbl)
+        layout.addWidget(summ_box)
+
+        tbl = QTableWidget(0, 4)
+        tbl.setHorizontalHeaderLabels(["Metric / Crop", "Day A", "Day B", "Delta"])
+        tbl.setAlternatingRowColors(True)
+        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tbl.verticalHeader().setVisible(False)
+        hdr = tbl.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c in (1, 2, 3):
+            hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(tbl, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        snap_by_id = {sn.id: sn for sn in snaps}
+
+        def _refresh() -> None:
+            a = snap_by_id.get(cb_a.currentData())
+            b = snap_by_id.get(cb_b.currentData())
+            if a is None or b is None:
+                return
+            diff = compute_snapshot_diff(a, b)
+            gap = abs(diff.days_elapsed)
+            gap_txt = f" ({gap}d span)" if gap != 1 else " (1d span)"
+
+            money_d = b.money - a.money
+            earned_d = b.total_money_earned - a.total_money_earned
+            ev_d = b.crop_ev - a.crop_ev
+            lvl_d = b.farming_level - a.farming_level
+            water_a = ((a.living_count - a.dry_count) / a.living_count * 100.0) if a.living_count else 0.0
+            water_b = ((b.living_count - b.dry_count) / b.living_count * 100.0) if b.living_count else 0.0
+            water_d = water_b - water_a
+            fert_d_pct = b.fert_pct - a.fert_pct
+
+            # Smart headline
+            bits = []
+            if earned_d > 0:
+                bits.append(f"earned <b style='color:#3ddc84'>+{earned_d:,}g</b>")
+            if ev_d != 0:
+                c = "#3ddc84" if ev_d > 0 else "#facc15"
+                bits.append(f"crop value <b style='color:{c}'>{ev_d:+,.0f}g</b>")
+            if diff.living_delta != 0:
+                bits.append(f"<b>{diff.living_delta:+d}</b> living crops")
+            if diff.dead_delta > 0:
+                bits.append(f"<b style='color:#f87171'>+{diff.dead_delta}</b> dead")
+            if lvl_d > 0:
+                bits.append(f"Farming Lv <b style='color:#3ddc84'>+{lvl_d}</b>")
+            headline = ", ".join(bits) if bits else "no major changes recorded"
+
+            summ_lbl.setText(
+                f"<b>{html.escape(a.date_label)}</b> → <b>{html.escape(b.date_label)}</b>"
+                f"<span style='color:#56d4dd'>{gap_txt}</span><br>"
+                f"<span style='color:#cbd5e1'>Summary: {headline}</span>"
+            )
+
+            rows = []
+            # Financial & value (always shown if either day has data)
+            if a.money or b.money:
+                rows.append(("Money", f"{a.money:,}g", f"{b.money:,}g", f"{money_d:+,}g", money_d, COLOR_GREEN if money_d > 0 else COLOR_YELLOW))
+            if a.total_money_earned or b.total_money_earned:
+                rows.append(("Total Earned", f"{a.total_money_earned:,}g", f"{b.total_money_earned:,}g", f"{earned_d:+,}g", earned_d, COLOR_GREEN if earned_d > 0 else COLOR_DIM))
+            if a.crop_ev or b.crop_ev:
+                rows.append(("Crop Value (EV)", f"{a.crop_ev:,.0f}g", f"{b.crop_ev:,.0f}g", f"{ev_d:+,.0f}g", ev_d, COLOR_GREEN if ev_d > 0 else COLOR_YELLOW))
+
+            # Core farm state
+            rows.append(("Living Crops", str(a.living_count), str(b.living_count), f"{diff.living_delta:+d}", diff.living_delta, COLOR_GREEN if diff.living_delta > 0 else COLOR_YELLOW))
+            rows.append(("Ready Now", str(a.ready_count), str(b.ready_count), f"{diff.ready_delta:+d}", diff.ready_delta, COLOR_GREEN if diff.ready_delta > 0 else COLOR_DIM))
+            if a.living_count or b.living_count:
+                rows.append(("Fertilized %", f"{a.fert_pct:.0f}%", f"{b.fert_pct:.0f}%", f"{fert_d_pct:+.0f}%", fert_d_pct, COLOR_MAGENTA if fert_d_pct != 0 else COLOR_DIM))
+                rows.append(("Watered %", f"{water_a:.0f}%", f"{water_b:.0f}%", f"{water_d:+.0f}%", water_d, COLOR_GREEN if water_d > 0 else (COLOR_YELLOW if water_d < 0 else COLOR_DIM)))
+            if a.dead_count or b.dead_count:
+                rows.append(("Dead Crops", str(a.dead_count), str(b.dead_count), f"{diff.dead_delta:+d}", diff.dead_delta, COLOR_RED if diff.dead_delta > 0 else COLOR_GREEN))
+            if lvl_d != 0:
+                rows.append(("Farming Level", str(a.farming_level), str(b.farming_level), f"{lvl_d:+d}", lvl_d, COLOR_GREEN if lvl_d > 0 else COLOR_DIM))
+
+            # Machines delta (only changed ones)
+            m_keys = sorted(set((a.machines or {}).keys()) | set((b.machines or {}).keys()))
+            for mk in m_keys:
+                va_m = (a.machines or {}).get(mk, 0)
+                vb_m = (b.machines or {}).get(mk, 0)
+                if vb_m != va_m:
+                    rows.append((f"Machine: {mk}", str(va_m), str(vb_m), f"{vb_m - va_m:+d}", vb_m - va_m, COLOR_CYAN))
+
+            # Crop deltas
+            for name, d in diff.crop_deltas:
+                cnt_a = sum(v for (_loc, _cn), v in a.living_by_crop.items() if (_cn if _loc == "Farm" else f"{_loc} • {_cn}") == name)
+                cnt_b = sum(v for (_loc, _cn), v in b.living_by_crop.items() if (_cn if _loc == "Farm" else f"{_loc} • {_cn}") == name)
+                rows.append((f"Crop: {name}", str(cnt_a), str(cnt_b), f"{d:+d}", d, COLOR_GREEN if d > 0 else COLOR_YELLOW))
+
+            tbl.setRowCount(len(rows))
+            for r_i, (lab, va, vb, d_txt, d_val, col) in enumerate(rows):
+                tbl.setItem(r_i, 0, _SortableItem(lab, r_i, COLOR_WHITE))
+                tbl.setItem(r_i, 1, _SortableItem(va, va, COLOR_SUBTLE, align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                tbl.setItem(r_i, 2, _SortableItem(vb, vb, COLOR_WHITE, align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                tbl.setItem(r_i, 3, _SortableItem(d_txt, d_val, col if d_val != 0 else COLOR_DIM, bold=(d_val != 0), align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+
+        def _swap() -> None:
+            ia, ib = cb_a.currentIndex(), cb_b.currentIndex()
+            cb_a.blockSignals(True); cb_b.blockSignals(True)
+            cb_a.setCurrentIndex(ib); cb_b.setCurrentIndex(ia)
+            cb_a.blockSignals(False); cb_b.blockSignals(False)
+            _refresh()
+
+        cb_a.currentIndexChanged.connect(lambda _: _refresh())
+        cb_b.currentIndexChanged.connect(lambda _: _refresh())
+        swap_btn.clicked.connect(_swap)
+        _refresh()
+        dlg.exec()
+
     def _export_history_days_csv(self) -> None:
         snapshots = self._history_filtered_snapshots
         if not snapshots:
@@ -1778,6 +1965,221 @@ class StardewTrackerMainWindow(QMainWindow):
         self.statusBar().showMessage(
             f"Exported {count} crop row(s) for {snap.date_label} to {out_path.name}", 5000
         )
+    def _build_analytics_tab(self) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        content = QWidget()
+        content.setObjectName("analytics-tab")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        controls_card = QFrame()
+        controls_card.setObjectName("info-box")
+        cl = QHBoxLayout(controls_card)
+        cl.setContentsMargins(12, 8, 12, 8)
+        cl.setSpacing(12)
+
+        cl.addWidget(QLabel("Buff:"))
+        self.an_buff_combo = _ChevronComboBox()
+        for b in range(5):
+            self.an_buff_combo.addItem(f"+{b} Farming", b)
+        self.an_buff_combo.currentIndexChanged.connect(self._render_analytics_tab)
+        cl.addWidget(self.an_buff_combo)
+
+        self.an_tiller_chk = QCheckBox("Tiller (+10%)")
+        self.an_artisan_chk = QCheckBox("Artisan (+40%)")
+        self.an_botanist_chk = QCheckBox("Botanist (Iridium Forage)")
+        self.an_fert_cost_chk = QCheckBox("Include Fertilizer Cost")
+        self.an_fert_cost_chk.setChecked(True)
+        self.an_regrow_sunk_chk = QCheckBox("Regrow Seed Sunk (0g)")
+        for chk in (
+            self.an_tiller_chk,
+            self.an_artisan_chk,
+            self.an_botanist_chk,
+            self.an_fert_cost_chk,
+            self.an_regrow_sunk_chk,
+        ):
+            chk.toggled.connect(self._render_analytics_tab)
+            cl.addWidget(chk)
+        cl.addStretch(1)
+        layout.addWidget(controls_card)
+
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        self.kpi_an_ev = _KpiCard("Gross EV (Best)")
+        self.kpi_an_net = _KpiCard("Net Profit / ROI")
+        self.kpi_an_ready = _KpiCard("Ready Today EV")
+        self.kpi_an_uplift = _KpiCard("Artisan Uplift")
+        self.kpi_an_luck = _KpiCard("Daily Luck")
+        for c in (self.kpi_an_ev, self.kpi_an_net, self.kpi_an_ready, self.kpi_an_uplift, self.kpi_an_luck):
+            kpi_row.addWidget(c, 1)
+        layout.addLayout(kpi_row)
+
+        self.an_machines_lbl = QLabel("")
+        self.an_machines_lbl.setWordWrap(True)
+        layout.addWidget(self.an_machines_lbl)
+
+        p_title = QLabel("Crop Profitability & Processing Comparison (Raw vs Keg vs Jar vs Dehydrator)")
+        p_title.setObjectName("section-title")
+        layout.addWidget(p_title)
+        self.an_profit_table = self._make_table(
+            "analytics",
+            [
+                "Location", "Crop", "Qty", "Cost Basis", "Raw EV",
+                "Keg EV", "Jar EV", "Dehydrator EV", "Best Strategy",
+                "Net Profit", "ROI %", "Quality % (N/S/G/I)",
+            ],
+            stretch_col=5,
+        )
+        self.an_profit_table.setMinimumHeight(240)
+        layout.addWidget(self.an_profit_table)
+
+        f_title = QLabel("Harvest Value Forecast")
+        f_title.setObjectName("section-title")
+        layout.addWidget(f_title)
+        self.an_forecast_table = self._make_table(
+            "forecast",
+            ["Window", "Tiles", "Cost Basis", "Raw EV", "Best EV", "Net (Best)"],
+            stretch_col=0,
+        )
+        self.an_forecast_table.setMinimumHeight(140)
+        layout.addWidget(self.an_forecast_table)
+
+        layout.addStretch(1)
+        scroll.setWidget(content)
+        return scroll
+
+    def _current_analytics_opts(self) -> AnalyticsOptions:
+        rep = self._latest_report
+        return AnalyticsOptions(
+            farming_level=rep.farming_level if rep else 0,
+            foraging_level=rep.foraging_level if rep else 0,
+            food_buff=int(self.an_buff_combo.currentData() or 0),
+            has_tiller=self.an_tiller_chk.isChecked(),
+            has_artisan=self.an_artisan_chk.isChecked(),
+            has_botanist=self.an_botanist_chk.isChecked(),
+            include_fertilizer_cost=self.an_fert_cost_chk.isChecked(),
+            regrow_seed_is_sunk=self.an_regrow_sunk_chk.isChecked(),
+        )
+
+    def _sync_analytics_controls_from_report(self, report: SaveReport) -> None:
+        for chk, val in (
+            (self.an_tiller_chk, report.has_tiller),
+            (self.an_artisan_chk, report.has_artisan),
+            (self.an_botanist_chk, report.has_botanist),
+        ):
+            chk.blockSignals(True)
+            chk.setChecked(val)
+            chk.blockSignals(False)
+
+    def _render_analytics_tab(self) -> None:
+        rep = self._latest_report
+        if rep is None:
+            return
+        summary = analyze_report(rep, self._current_analytics_opts())
+
+        self.kpi_an_ev.update_card(f"{summary.total_best_ev:,.0f}g", f"Raw: {summary.total_raw_ev:,.0f}g")
+        roi_txt = f"{summary.overall_roi_pct:+.1f}% ROI" if summary.overall_roi_pct is not None else "No seed cost"
+        self.kpi_an_net.update_card(
+            f"{summary.total_net_best:,.0f}g",
+            roi_txt,
+            variant="ok" if summary.total_net_best >= 0 else "danger",
+            accent="ok" if summary.total_net_best >= 0 else "danger",
+        )
+        self.kpi_an_ready.update_card(
+            f"{summary.ready_best_ev:,.0f}g",
+            f"{summary.ready_tiles} tiles ready (Raw: {summary.ready_raw_ev:,.0f}g)",
+            variant="ok" if summary.ready_tiles else "",
+            accent="ok" if summary.ready_tiles else "",
+        )
+        self.kpi_an_uplift.update_card(
+            f"+{summary.artisan_uplift:,.0f}g",
+            "processing vs raw",
+            variant="fert",
+            accent="fert",
+        )
+        self.kpi_an_luck.update_card(
+            f"{summary.daily_luck:+.3f}",
+            f"{summary.daily_luck_tier} (no effect on crop quality)",
+        )
+
+        if summary.artisan_machines:
+            m_parts = [f"<b>{html.escape(k)}:</b> {v}" for k, v in sorted(summary.artisan_machines.items())]
+            extra = f" • Empty fert tiles cost: <b>{summary.empty_fert_cost:,.0f}g</b>" if summary.empty_fert_cost > 0 else ""
+            self.an_machines_lbl.setText("<b>Detected Machines:</b> " + "  •  ".join(m_parts) + extra)
+        else:
+            self.an_machines_lbl.setText("<span style='color:#8b95a5'>No Keg / Preserves Jar / Dehydrator / Cask detected.</span>")
+
+        # جدول الربحية
+        self.an_profit_table.setRowCount(len(summary.rows))
+        for r_idx, row in enumerate(summary.rows):
+            qp = row.avg_probs
+            vals = [
+                (row.location_label, row.location_label),
+                (row.crop_name, row.crop_name),
+                (str(row.qty), row.qty),
+                (f"{row.cost_basis:,.0f}g", row.cost_basis),
+                (f"{row.raw_ev:,.0f}g", row.raw_ev),
+                (f"{row.keg_ev:,.0f}g" if row.keg_ev is not None else "—", row.keg_ev or -1.0),
+                (f"{row.jar_ev:,.0f}g" if row.jar_ev is not None else "—", row.jar_ev or -1.0),
+                (f"{row.dehydrator_ev:,.0f}g" if row.dehydrator_ev is not None else "—", row.dehydrator_ev or -1.0),
+                (row.best_strategy, row.best_strategy),
+                (f"{row.net_profit:,.0f}g", row.net_profit),
+                (f"{row.roi_pct:+.1f}%" if row.roi_pct is not None else "—", row.roi_pct if row.roi_pct is not None else -1e9),
+                (f"{qp.normal*100:.0f}/{qp.silver*100:.0f}/{qp.gold*100:.0f}/{qp.iridium*100:.0f}%", qp.gold + qp.iridium),
+            ]
+            for c_idx, (txt, sort_val) in enumerate(vals):
+                self.an_profit_table.setItem(r_idx, c_idx, _SortableItem(txt, sort_val))
+
+        self.an_forecast_table.setRowCount(len(summary.forecasts))
+        for r_idx, b in enumerate(summary.forecasts):
+            vals = [
+                (b.label, r_idx),
+                (str(b.tile_count), b.tile_count),
+                (f"{b.cost_basis:,.0f}g", b.cost_basis),
+                (f"{b.raw_ev:,.0f}g", b.raw_ev),
+                (f"{b.best_ev:,.0f}g", b.best_ev),
+                (f"{b.net_best:,.0f}g", b.net_best),
+            ]
+            for c_idx, (txt, sort_val) in enumerate(vals):
+                self.an_forecast_table.setItem(r_idx, c_idx, _SortableItem(txt, sort_val))
+        self._apply_saved_sort("forecast", self.an_forecast_table)
+
+    def _on_log_harvest_clicked(self) -> None:
+        rep = self._latest_report
+        if rep is None or self._current_save_key is None:
+            return
+        crop = self.rng_crop_combo.currentText()
+        fert_raw = self.rng_fert_combo.currentText()
+        fert = None if fert_raw == "None" else fert_raw
+        opts = self._current_analytics_opts()
+        res = evaluate_harvest_rng(
+            crop, fert,
+            self.rng_n.value(), self.rng_s.value(), self.rng_g.value(), self.rng_i.value(),
+            opts,
+        )
+        if res.total_rolled_items <= 0:
+            self.rng_result_lbl.setText("<span style='color:#facc15'>Enter at least 1 harvested crop.</span>")
+            return
+        self._history.record_harvest_log(
+            self._current_save_key, rep.farm_label, rep.player_name, rep.version,
+            year=rep.year, season=rep.season, day=rep.day,
+            crop_name=crop, fertilizer=fert_raw, farming_level=opts.effective_farming_level,
+            n_normal=self.rng_n.value(), n_silver=self.rng_s.value(),
+            n_gold=self.rng_g.value(), n_iridium=self.rng_i.value(),
+            expected_val=res.expected_value, realized_val=res.realized_value,
+            z_score=res.z_score, rng_score=res.rng_score,
+        )
+        color = "#3ddc84" if res.rng_score >= 60 else ("#f87171" if res.rng_score < 40 else "#56d4dd")
+        self.rng_result_lbl.setText(
+            f"<b>{html.escape(crop)}</b> ({res.total_rolled_items} crops) — "
+            f"Expected: <b>{res.expected_value:,.0f}g</b> • Realized: <b>{res.realized_value:,.0f}g</b> "
+            f"({res.value_delta:+,.0f}g / {res.value_delta_pct:+.1f}%) • "
+            f"Z: <b>{res.z_score:+.2f}</b> • RNG Score: <b style='color:{color}'>{res.rng_score:.1f}/100 ({res.verdict})</b>"
+        )
 
     def _make_table(
         self,
@@ -1828,6 +2230,7 @@ class StardewTrackerMainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.tabs.setCurrentIndex(0))
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.tabs.setCurrentIndex(1))
         QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.tabs.setCurrentIndex(2))
+        QShortcut(QKeySequence("Ctrl+4"), self, activated=lambda: self.tabs.setCurrentIndex(3))
         QShortcut(QKeySequence("F5"), self, activated=self._on_refresh_clicked)
         QShortcut(QKeySequence("Ctrl+R"), self, activated=self._on_refresh_clicked)
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self._on_browse_clicked)
@@ -1975,7 +2378,7 @@ class StardewTrackerMainWindow(QMainWindow):
     @Slot()
     def _open_history_from_tray(self) -> None:
         self._restore_window()
-        self.tabs.setCurrentIndex(2)
+        self.tabs.setCurrentIndex(3)
 
     @Slot()
     def _quit_app(self) -> None:
@@ -1995,10 +2398,17 @@ class StardewTrackerMainWindow(QMainWindow):
             if all(p.resolve() != resolved_initial for p in saves):
                 saves.insert(0, initial_save)
             target = initial_save
-        elif saves:
-            target = saves[0]
         else:
-            target = None
+            _ls = Path(__file__).resolve().parent.parent / "data" / "last_save.txt"
+            _saved = Path(_ls.read_text(encoding="utf-8").strip()) if _ls.is_file() else None
+            if _saved is not None and _saved.is_file():
+                if all(p.resolve() != _saved.resolve() for p in saves):
+                    saves.insert(0, _saved)
+                target = _saved
+            elif saves:
+                target = saves[0]
+            else:
+                target = None
 
         self._populate_save_combo(saves, target)
         if target is not None:
@@ -2042,6 +2452,7 @@ class StardewTrackerMainWindow(QMainWindow):
         self._current_farm_label = ""
         self._current_is_old_backup = False
         self._latest_report_date = None
+        self._latest_report = None
 
         self.setWindowTitle("Stardew Crop Tracker")
         self.farm_title_lbl.setText("Stardew Crop Tracker")
@@ -2186,6 +2597,9 @@ class StardewTrackerMainWindow(QMainWindow):
         sp = self.save_combo.itemData(index)
         if isinstance(sp, Path):
             if self._save_path is None or sp.resolve() != self._save_path.resolve():
+                _ls = Path(__file__).resolve().parent.parent / "data" / "last_save.txt"
+                _ls.parent.mkdir(parents=True, exist_ok=True)
+                _ls.write_text(str(sp.resolve()), encoding="utf-8")
                 self._switch_save(sp)
 
     @Slot()
@@ -2222,6 +2636,9 @@ class StardewTrackerMainWindow(QMainWindow):
             existing.insert(0, new_path)
 
         self._populate_save_combo(existing, new_path)
+        _ls = Path(__file__).resolve().parent.parent / "data" / "last_save.txt"
+        _ls.parent.mkdir(parents=True, exist_ok=True)
+        _ls.write_text(str(new_path.resolve()), encoding="utf-8")
         self._switch_save(new_path)
 
     @Slot()
@@ -2274,7 +2691,9 @@ class StardewTrackerMainWindow(QMainWindow):
             self._populate_history_table()
         elif key == "history_crops":
             self._render_history_crops_table()
-
+        elif key in ("analytics", "forecast"):
+            self._render_analytics_tab()
+    
     def _on_header_clicked(self, key: str, table: QTableWidget, col: int) -> None:
         cur_col, cur_order = self._sort_state[key]
         if cur_col != col:
@@ -2355,12 +2774,20 @@ class StardewTrackerMainWindow(QMainWindow):
 
         menu.addSeparator()
 
-        map_action = menu.addAction("Show on Map (Soon)")
-        map_action.setEnabled(False)
+        map_action = menu.addAction("Show on Map...")
+        map_action.setEnabled(bool(tiles) and self._latest_report is not None)
 
         chosen = menu.exec(global_pos)
         if chosen == locations_action and tiles:
             dlg = _TilesDialog(label, tiles, self)
+            dlg.exec()
+        elif chosen == map_action and tiles and self._latest_report is not None:
+            dlg = FarmMapDialog(
+                self._latest_report,
+                highlight_tiles=tiles,
+                highlight_label=label,
+                parent=self,
+            )
             dlg.exec()
         elif chosen == copy_action and tiles:
             text = ", ".join(f"({x}, {y})" for x, y in tiles)
@@ -2509,6 +2936,9 @@ class StardewTrackerMainWindow(QMainWindow):
 
         self._render_schedule_table()
         self._render_farm_table()
+        self._latest_report = report
+        self._sync_analytics_controls_from_report(report)
+        self._render_analytics_tab()
 
         self._current_save_key = self._history.save_key_for_path(report.save_path)
         backfilled_label: Optional[str] = None

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -15,6 +16,27 @@ SEASON_ORDER = {"spring": 0, "summer": 1, "fall": 2, "winter": 3}
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS harvest_logs (
+    id             INTEGER PRIMARY KEY,
+    farm_id        INTEGER NOT NULL REFERENCES farms(id) ON DELETE CASCADE,
+    year           INTEGER NOT NULL,
+    season         TEXT NOT NULL,
+    day            INTEGER NOT NULL,
+    crop_name      TEXT NOT NULL,
+    fertilizer     TEXT NOT NULL DEFAULT '',
+    farming_level  INTEGER NOT NULL,
+    n_normal       INTEGER NOT NULL,
+    n_silver       INTEGER NOT NULL,
+    n_gold         INTEGER NOT NULL,
+    n_iridium      INTEGER NOT NULL,
+    expected_val   REAL NOT NULL,
+    realized_val   REAL NOT NULL,
+    z_score        REAL NOT NULL,
+    rng_score      REAL NOT NULL,
+    logged_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_harvest_logs_farm ON harvest_logs(farm_id);
 
 CREATE TABLE IF NOT EXISTS farms (
     id          INTEGER PRIMARY KEY,
@@ -70,6 +92,25 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_farm ON snapshots(farm_id);
 CREATE INDEX IF NOT EXISTS idx_snapshot_crops_snap ON snapshot_crops(snapshot_id);
 """
 
+@dataclass(frozen=True)
+class HarvestLogRow:
+    id: int
+    year: int
+    season: str
+    day: int
+    crop_name: str
+    fertilizer: str
+    farming_level: int
+    n_normal: int
+    n_silver: int
+    n_gold: int
+    n_iridium: int
+    expected_val: float
+    realized_val: float
+    z_score: float
+    rng_score: float
+    logged_at: str
+
 
 @dataclass(frozen=True)
 class SnapshotSummary:
@@ -88,6 +129,11 @@ class SnapshotSummary:
     fertilizers: Dict[str, int] = field(default_factory=dict)
     living_by_crop: Dict[Tuple[str, str], int] = field(default_factory=dict)
     dead_by_crop: Dict[Tuple[str, str], int] = field(default_factory=dict)
+    money: int = 0
+    total_money_earned: int = 0
+    farming_level: int = 0
+    machines: Dict[str, int] = field(default_factory=dict)
+    crop_ev: float = 0.0
 
     @property
     def date_label(self) -> str:
@@ -394,6 +440,17 @@ class HistoryStore:
         self._conn.execute("PRAGMA foreign_keys = ON;")
         self._conn.execute("PRAGMA journal_mode = WAL;")
         self._conn.executescript(SCHEMA_SQL)
+        for col_def in (
+            "money INTEGER NOT NULL DEFAULT 0",
+            "total_money_earned INTEGER NOT NULL DEFAULT 0",
+            "farming_level INTEGER NOT NULL DEFAULT 0",
+            "machines_json TEXT NOT NULL DEFAULT '{}'",
+            "crop_ev REAL NOT NULL DEFAULT 0.0",
+        ):
+            try:
+                self._conn.execute(f"ALTER TABLE snapshots ADD COLUMN {col_def};")
+            except sqlite3.OperationalError:
+                pass
 
     @staticmethod
     def save_key_for_path(save_path: Path) -> str:
@@ -446,6 +503,15 @@ class HistoryStore:
         dry_count = report.dry_count
         wither_risk = report.wither_risk_count
         fert_totals = report.fertilizer_totals
+        money_val = int(getattr(report, "money", 0) or 0)
+        total_earned_val = int(getattr(report, "total_money_earned", 0) or 0)
+        farming_lvl_val = int(getattr(report, "farming_level", 0) or 0)
+        machines_json_val = json.dumps(getattr(report, "artisan_machines", {}) or {})
+        try:
+            from analytics import analyze_report
+            crop_ev_val = float(analyze_report(report).total_best_ev)
+        except Exception:
+            crop_ev_val = 0.0
 
         with self._conn:
             if only_if_missing:
@@ -489,18 +555,24 @@ class HistoryStore:
                 INSERT INTO snapshots (
                     farm_id, year, season, day, save_mtime,
                     living_count, dead_count, ready_count,
-                    fert_count, dry_count, wither_risk, captured_at
+                    fert_count, dry_count, wither_risk, captured_at,
+                    money, total_money_earned, farming_level, machines_json, crop_ev
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?)
                 ON CONFLICT(farm_id, year, season, day) DO UPDATE SET
-                    save_mtime   = excluded.save_mtime,
-                    living_count = excluded.living_count,
-                    dead_count   = excluded.dead_count,
-                    ready_count  = excluded.ready_count,
-                    fert_count   = excluded.fert_count,
-                    dry_count    = excluded.dry_count,
-                    wither_risk  = excluded.wither_risk,
-                    captured_at  = datetime('now')
+                    save_mtime         = excluded.save_mtime,
+                    living_count       = excluded.living_count,
+                    dead_count         = excluded.dead_count,
+                    ready_count        = excluded.ready_count,
+                    fert_count         = excluded.fert_count,
+                    dry_count          = excluded.dry_count,
+                    wither_risk        = excluded.wither_risk,
+                    captured_at        = datetime('now'),
+                    money              = excluded.money,
+                    total_money_earned = excluded.total_money_earned,
+                    farming_level      = excluded.farming_level,
+                    machines_json      = excluded.machines_json,
+                    crop_ev            = excluded.crop_ev
                 """,
                 (
                     farm_id,
@@ -514,6 +586,11 @@ class HistoryStore:
                     fert_count,
                     dry_count,
                     wither_risk,
+                    money_val,
+                    total_earned_val,
+                    farming_lvl_val,
+                    machines_json_val,
+                    crop_ev_val,
                 ),
             )
             snap_row = self._conn.execute(
@@ -647,6 +724,11 @@ class HistoryStore:
                 fertilizers=fert_maps.get(int(r["id"]), {}),
                 living_by_crop=dict(living_maps.get(int(r["id"]), {})),
                 dead_by_crop=dict(dead_maps.get(int(r["id"]), {})),
+                money=int(r["money"]) if "money" in r.keys() else 0,
+                total_money_earned=int(r["total_money_earned"]) if "total_money_earned" in r.keys() else 0,
+                farming_level=int(r["farming_level"]) if "farming_level" in r.keys() else 0,
+                machines=json.loads(r["machines_json"]) if ("machines_json" in r.keys() and r["machines_json"]) else {},
+                crop_ev=float(r["crop_ev"]) if "crop_ev" in r.keys() else 0.0,
             )
             for r in rows
         ]
@@ -684,6 +766,70 @@ class HistoryStore:
             )
             for r in rows
         ]
+    def record_harvest_log(
+            self,
+            save_key: str,
+            farm_label: str,
+            player_name: str,
+            version: str,
+            *,
+            year: int,
+            season: str,
+            day: int,
+            crop_name: str,
+            fertilizer: str,
+            farming_level: int,
+            n_normal: int,
+            n_silver: int,
+            n_gold: int,
+            n_iridium: int,
+            expected_val: float,
+            realized_val: float,
+            z_score: float,
+            rng_score: float,
+        ) -> int:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO farms (save_key, farm_label, player_name, version)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(save_key) DO NOTHING
+                    """,
+                    (save_key, farm_label, player_name, version),
+                )
+                farm_id = self._conn.execute(
+                    "SELECT id FROM farms WHERE save_key = ?", (save_key,)
+                ).fetchone()[0]
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO harvest_logs (
+                        farm_id, year, season, day, crop_name, fertilizer,
+                        farming_level, n_normal, n_silver, n_gold, n_iridium,
+                        expected_val, realized_val, z_score, rng_score
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        farm_id, year, season, day, crop_name, fertilizer,
+                        farming_level, n_normal, n_silver, n_gold, n_iridium,
+                        expected_val, realized_val, z_score, rng_score,
+                    ),
+                )
+                return int(cur.lastrowid)
+    
+    def get_harvest_logs(self, save_key: str) -> List[HarvestLogRow]:
+        rows = self._conn.execute(
+            """
+            SELECT h.id, h.year, h.season, h.day, h.crop_name, h.fertilizer,
+                    h.farming_level, h.n_normal, h.n_silver, h.n_gold, h.n_iridium,
+                    h.expected_val, h.realized_val, h.z_score, h.rng_score, h.logged_at
+            FROM harvest_logs h
+            JOIN farms f ON f.id = h.farm_id
+            WHERE f.save_key = ?
+            ORDER BY h.id DESC
+            """,
+            (save_key,),
+        ).fetchall()
+        return [HarvestLogRow(*r) for r in rows]
 
 
 if __name__ == "__main__":
