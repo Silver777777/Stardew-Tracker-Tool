@@ -423,6 +423,207 @@ class _SortableTreeItem(QTreeWidgetItem):
         return self.text(col).lower() < other.text(col).lower()
 
 
+from PySide6.QtCore import QEvent, QObject, QPointF, QTimer
+from PySide6.QtGui import QCursor
+from PySide6.QtWidgets import QToolButton
+
+
+class _DotsMenuButton(QToolButton):
+    def paintEvent(self, event: Any) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        color = QColor("#f8fafc") if (self.isDown() or self.underMouse()) else QColor("#cbd5e1")
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        for dy in (-4.8, 0.0, 4.8):
+            painter.drawEllipse(QPointF(cx, cy + dy), 1.6, 1.6)
+        painter.end()
+
+
+class _RowMenuButtonHelper(QObject):
+    """Shows a hover-only floating 3-dot menu trigger on the right edge of rows."""
+
+    def __init__(self, view: QAbstractItemView, callback: Any) -> None:
+        super().__init__(view)
+        self._view = view
+        self._callback = callback
+        self._menu_open = False
+
+        vp = view.viewport()
+        view.setMouseTracking(True)
+        vp.setMouseTracking(True)
+
+        btn = _DotsMenuButton(vp)
+        btn.setObjectName("row-menu-btn")
+        btn.setText("")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setAutoRaise(True)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setToolTip("Actions")
+        btn.setStyleSheet(
+            "QToolButton {"
+            "  background-color: rgba(23, 31, 44, 235);"
+            "  border: 1px solid #334155;"
+            "  border-radius: 5px;"
+            "  padding: 0px;"
+            "}"
+            "QToolButton:hover {"
+            "  background-color: #2b384d;"
+            "  border-color: #56d4dd;"
+            "}"
+            "QToolButton:pressed {"
+            "  background-color: #1e293b;"
+            "}"
+        )
+        btn.hide()
+        btn.clicked.connect(self._on_clicked)
+        self._btn = btn
+
+        vp.installEventFilter(self)
+        btn.installEventFilter(self)
+
+        view.verticalScrollBar().valueChanged.connect(self._schedule_refresh)
+        view.horizontalScrollBar().valueChanged.connect(self._schedule_refresh)
+        model = view.model()
+        if model is not None:
+            model.modelReset.connect(self._schedule_refresh)
+            model.layoutChanged.connect(self._schedule_refresh)
+            model.rowsRemoved.connect(self._schedule_refresh)
+            model.rowsInserted.connect(self._schedule_refresh)
+        if isinstance(view, QTreeWidget):
+            view.itemExpanded.connect(self._schedule_refresh)
+            view.itemCollapsed.connect(self._schedule_refresh)
+
+    def _is_alive(self) -> bool:
+        try:
+            _ = self._view.viewport()
+            _ = self._btn.isVisible()
+            return True
+        except RuntimeError:
+            return False
+
+    def _schedule_refresh(self, *_args: Any) -> None:
+        if self._menu_open or not self._is_alive():
+            return
+        QTimer.singleShot(0, self._refresh_under_cursor)
+
+    def _cursor_inside_vp(self) -> bool:
+        try:
+            vp = self._view.viewport()
+            if not vp.isVisible():
+                return False
+            return vp.rect().contains(vp.mapFromGlobal(QCursor.pos()))
+        except RuntimeError:
+            return False
+
+    def _refresh_under_cursor(self) -> None:
+        if self._menu_open or not self._is_alive():
+            return
+        if not self._cursor_inside_vp():
+            try:
+                self._btn.hide()
+            except RuntimeError:
+                pass
+            return
+        self._update_for_pos(self._view.viewport().mapFromGlobal(QCursor.pos()))
+
+    def _row_geometry(self, pos: QPoint) -> Optional[Tuple[int, int]]:
+        vp = self._view.viewport()
+        if isinstance(self._view, QTreeWidget):
+            item = self._view.itemAt(pos)
+            if item is None:
+                return None
+            r = self._view.visualItemRect(item)
+            if r.height() <= 0 or r.bottom() < 0 or r.top() > vp.height():
+                return None
+            return (r.top(), r.height())
+        if isinstance(self._view, QTableWidget):
+            row = self._view.rowAt(pos.y())
+            if row < 0:
+                return None
+            top = self._view.rowViewportPosition(row)
+            h = self._view.rowHeight(row)
+            if h <= 0 or top + h < 0 or top > vp.height():
+                return None
+            return (top, h)
+        return None
+
+    def _update_for_pos(self, pos: QPoint) -> None:
+        geom = self._row_geometry(pos)
+        if geom is None:
+            self._btn.hide()
+            return
+        top, h = geom
+        vp = self._view.viewport()
+        bw = 24
+        bh = max(18, min(24, h - 4))
+        self._btn.setFixedSize(bw, bh)
+        x = max(0, vp.width() - bw - 6)
+        y = top + (h - bh) // 2
+        self._btn.move(x, y)
+        if not self._btn.isVisible():
+            self._btn.show()
+        self._btn.raise_()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if not self._is_alive():
+            return False
+        try:
+            etype = event.type()
+            vp = self._view.viewport()
+        except RuntimeError:
+            return False
+        if obj is vp:
+            if etype in (QEvent.Type.MouseMove, QEvent.Type.HoverMove):
+                if not self._menu_open:
+                    pos = event.position().toPoint() if hasattr(event, "position") else vp.mapFromGlobal(QCursor.pos())
+                    self._update_for_pos(pos)
+            elif etype == QEvent.Type.Leave:
+                if not self._menu_open and not self._cursor_inside_vp():
+                    self._btn.hide()
+            elif etype == QEvent.Type.Resize:
+                self._schedule_refresh()
+        elif obj is self._btn:
+            if etype == QEvent.Type.Leave:
+                if not self._menu_open and not self._cursor_inside_vp():
+                    self._btn.hide()
+        return False
+
+    def _find_row_pos(self) -> Optional[QPoint]:
+        vp = self._view.viewport()
+        cy = self._btn.geometry().center().y()
+        if isinstance(self._view, QTableWidget):
+            row = self._view.rowAt(cy)
+            if row < 0:
+                return None
+            for c in range(self._view.columnCount()):
+                if not self._view.isColumnHidden(c) and self._view.item(row, c) is not None:
+                    cx = self._view.columnViewportPosition(c) + 4
+                    if 0 <= cx < vp.width():
+                        return QPoint(cx, cy)
+            return QPoint(min(10, max(0, vp.width() - 1)), cy)
+        if isinstance(self._view, QTreeWidget):
+            pt = QPoint(min(10, max(0, vp.width() - 1)), cy)
+            return pt if self._view.itemAt(pt) is not None else None
+        return None
+
+    def _on_clicked(self) -> None:
+        row_pos = self._find_row_pos()
+        if row_pos is None:
+            self._btn.hide()
+            return
+        self._menu_open = True
+        try:
+            menu_pos = self._btn.mapToGlobal(QPoint(0, self._btn.height()))
+            self._callback(row_pos, menu_pos)
+        finally:
+            self._menu_open = False
+            self._refresh_under_cursor()
+
+
 class _CropTreeWidget(QTreeWidget):
     def drawBranches(self, painter: QPainter, rect: QRect, index: Any) -> None:
         super().drawBranches(painter, rect, index)
@@ -1019,6 +1220,7 @@ class StardewTrackerMainWindow(QMainWindow):
         tree.customContextMenuRequested.connect(self._on_farm_context_menu)
 
         self.farm_tree = tree
+        self._farm_menu_btn = _RowMenuButtonHelper(self.farm_tree, self._on_farm_context_menu)
         layout.addWidget(self.farm_tree, stretch=1)
         return tab
 
@@ -1131,6 +1333,7 @@ class StardewTrackerMainWindow(QMainWindow):
         self.history_table.itemSelectionChanged.connect(self._on_history_selection_changed)
         self.history_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.history_table.customContextMenuRequested.connect(self._on_history_context_menu)
+        self._history_menu_btn = _RowMenuButtonHelper(self.history_table, self._on_history_context_menu)
         self.history_splitter.addWidget(self.history_table)
 
         detail_panel = QWidget()
@@ -1658,7 +1861,7 @@ class StardewTrackerMainWindow(QMainWindow):
         if hasattr(self, "history_compare_btn"):
             self.history_compare_btn.setEnabled(len(self._history_snapshots) >= 2)
 
-    def _on_history_context_menu(self, pos: QPoint) -> None:
+    def _on_history_context_menu(self, pos: QPoint, menu_pos: Optional[QPoint] = None) -> None:
         item = self.history_table.itemAt(pos)
         if item is None:
             return
@@ -1672,7 +1875,8 @@ class StardewTrackerMainWindow(QMainWindow):
 
         menu = QMenu(self)
         delete_action = menu.addAction(f"Delete Snapshot ({snap.date_label})...")
-        chosen = menu.exec(self.history_table.viewport().mapToGlobal(pos))
+        global_pos = menu_pos if menu_pos is not None else self.history_table.viewport().mapToGlobal(pos)
+        chosen = menu.exec(global_pos)
         if chosen == delete_action:
             self._confirm_delete_snapshot(snap)
 
@@ -2797,15 +3001,16 @@ class StardewTrackerMainWindow(QMainWindow):
                 3500,
             )
 
-    def _on_farm_context_menu(self, pos: QPoint) -> None:
+    def _on_farm_context_menu(self, pos: QPoint, menu_pos: Optional[QPoint] = None) -> None:
         item = self.farm_tree.itemAt(pos)
         if item is None:
             return
         self.farm_tree.setCurrentItem(item)
         label = item.data(0, ROLE_LABEL) or item.text(0)
         tiles = item.data(0, ROLE_TILES) or ()
+        global_pos = menu_pos if menu_pos is not None else self.farm_tree.viewport().mapToGlobal(pos)
         self._show_tiles_context_menu(
-            self.farm_tree.viewport().mapToGlobal(pos),
+            global_pos,
             str(label),
             tuple(tiles),
         )
