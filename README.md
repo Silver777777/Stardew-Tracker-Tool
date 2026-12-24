@@ -1,6 +1,6 @@
 # Stardew Tracker Tool
 
-A small desktop app I made to read Stardew Valley save files and track crops without having to check every plot in-game.
+A standalone, read-only desktop app for Stardew Valley. Unlike mods, it requires no SMAPI and never touches your game or save files—just fast, live tracking in the background for vanilla players.
 
 It's still in beta (`v0.1.0-beta`), so expect a few rough edges. If something breaks, just open an issue.
 
@@ -22,6 +22,7 @@ If you don't want to run the prebuilt binary, the full source is right here.
 
 ## Running from source
 ```bash
-git clone [https://github.com/Silver777777/Stardew-Tracker-Tool.git](https://github.com/Silver777777/Stardew-Tracker-Tool.git)
+git clone https://github.com/Silver777777/Stardew-Tracker-Tool.git
 cd Stardew-Tracker-Tool
 uv run main.py
+```
